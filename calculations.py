@@ -1,12 +1,16 @@
-"""Yearly CAD Portfolio Analytics, Forward Gain/Loss Simulator & ML Signal Engine.
+"""Hybrid Yearly/Monthly Portfolio Analytics, Forward Simulator & ML Signal Engine (CAD).
 
-Reads `Case Study.xlsx` and `etf_monthly_and_yearly_total_returns.xlsx` (Yearly_Returns_CAD)
-to power a strictly 3-page Streamlit dashboard using yearly CAD total return data:
+Reads `Case Study.xlsx` and `etf_monthly_and_yearly_total_returns.xlsx` to power
+a strictly 3-page Streamlit dashboard:
 
-1. Historical Performance, Risk & Mix Profiles vs. 70/30 Reference Portfolio
-2. Future Potential Gain/Loss Range Simulation (Student-t Monte Carlo / Bootstrap / Gaussian)
-3. Machine Learning Pattern & Signal Detection on Yearly Data (K-Means Regimes,
-   Isolation Forest Anomaly Detection, RidgeCV + Random Forest Signal Drivers, and PCA)
+- Page 1 (YEARLY DATA): Historical Performance, Risk & Mix Profiles vs. 70/30 Reference
+  using `Yearly_Returns_CAD` and `Reference Index and Funding`.
+- Page 2 (MONTHLY DATA): Future Potential Gain/Loss Range Simulator using
+  `Monthly_Returns_CAD` (monthly-step Fat-Tailed Student-t Monte Carlo, 3-Month Block
+  Bootstrap, and Gaussian Monte Carlo — including intra-horizon monthly Max Drawdown).
+- Page 3 (MONTHLY DATA): Machine Learning Pattern & Signal Detection (`scikit-learn`)
+  using `Monthly_Returns_CAD` (GMM Macro Regimes, Isolation Forest Tail Anomalies,
+  Random Forest Active-Return Drivers, and PCA Latent Risk Factors).
 """
 
 from __future__ import annotations
@@ -17,12 +21,9 @@ from typing import Any, BinaryIO, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
-from sklearn.cluster import KMeans
 from sklearn.decomposition import PCA
 from sklearn.ensemble import IsolationForest, RandomForestRegressor
-from sklearn.linear_model import RidgeCV
-from sklearn.metrics import r2_score
-from sklearn.model_selection import LeaveOneOut, cross_val_predict
+from sklearn.mixture import GaussianMixture
 from sklearn.preprocessing import StandardScaler
 
 
@@ -45,20 +46,21 @@ ASSET_DISPLAY_ORDER: List[str] = [
 
 INVESTABLE_ASSETS: List[str] = list(ASSET_TO_ETF_MAP.keys())
 REFERENCE_COL: str = "70/30 Reference"
+REFERENCE_PROXY_COL: str = "70/30 Reference (Monthly Proxy)"
 FUNDING_COL: str = "Cash and Funding"
 RF_COL: str = "Risk-Free Proxy"
 FUNDING_SPREAD_BPS: float = 0.0030  # Funding rate quoted at +30 bps over cash/Rf
 
-YEARLY_REGIME_ORDER: List[str] = [
-    "Low-Rate / Steady Growth",
-    "Inflation / Commodity Shock",
-    "Higher-Rate / Equity Boom",
+REGIME_ORDER: List[str] = [
+    "Low-Rate / Bond-Diversified",
+    "Reflationary / Low-Vol Boom",
+    "Higher-Rate / Positive Corr",
 ]
 
 
 @dataclass
 class PortfolioDataset:
-    """Container holding parsed raw inputs and computed yearly portfolio returns."""
+    """Container holding parsed yearly inputs and computed yearly portfolio returns (Page 1)."""
 
     weights_df: pd.DataFrame
     yearly_df: pd.DataFrame
@@ -70,56 +72,72 @@ class PortfolioDataset:
 
 
 @dataclass
-class SimulationOutput:
-    """Container for forward gain/loss simulation outputs."""
+class MonthlyPortfolioDataset:
+    """Container holding monthly CAD ETF returns, mix returns & rolling macro features (Pages 2 & 3)."""
+
+    weights_df: pd.DataFrame
+    monthly_df: pd.DataFrame
+    mix_names: List[str]
+    all_portfolios: List[str]
+    include_ytd: bool
+    n_months: int
+
+
+@dataclass
+class MonthlySimulationOutput:
+    """Container for monthly-step forward gain/loss simulation outputs (Page 2)."""
 
     summary_df: pd.DataFrame
     terminal_returns: Dict[str, np.ndarray]
     terminal_active: Dict[str, np.ndarray]
+    max_drawdowns: Dict[str, np.ndarray]
     fan_df: pd.DataFrame
     horizon_years: int
+    horizon_months: int
     n_sims: int
     method: str
     funding_rate: float
+    calibration_months: int
 
 
 @dataclass
-class YearlyMLRegimeOutput:
-    """Container for K-Means yearly macro regime clustering."""
+class MLRegimeOutput:
+    """Container for monthly GMM macro regime clustering outputs (Page 3)."""
 
     timeline_df: pd.DataFrame
     conditional_perf_df: pd.DataFrame
     centroids_df: pd.DataFrame
-    latest_year: str
+    transition_matrix: pd.DataFrame
     latest_regime: str
+    latest_confidence: float
+    latest_date: pd.Timestamp
 
 
 @dataclass
-class YearlyMLAnomalyOutput:
-    """Container for Isolation Forest yearly tail-risk / outlier detection."""
+class MLAnomalyOutput:
+    """Container for monthly Isolation Forest anomaly detection outputs (Page 3)."""
 
     timeline_df: pd.DataFrame
     top_anomalies_df: pd.DataFrame
     n_flagged: int
-    latest_year: str
+    latest_date: pd.Timestamp
     latest_score: float
     latest_flagged: bool
 
 
 @dataclass
-class YearlyMLDriverOutput:
-    """Container for RidgeCV (LOOCV) + Random Forest active-return signal drivers."""
+class MLDriverOutput:
+    """Container for monthly Random Forest active-return drivers and live macro signals (Page 3)."""
 
-    sensitivity_df: pd.DataFrame
     importance_df: pd.DataFrame
-    loocv_r2: Dict[str, float]
+    r2_scores: Dict[str, float]
     live_signals_df: pd.DataFrame
-    latest_year: str
+    latest_date: pd.Timestamp
 
 
 @dataclass
-class YearlyMLPCAOutput:
-    """Container for sign-aligned yearly PCA latent risk factors."""
+class MLPCAOutput:
+    """Container for sign-aligned monthly PCA latent factor discovery (Page 3)."""
 
     explained_variance: pd.Series
     asset_loadings_df: pd.DataFrame
@@ -127,7 +145,7 @@ class YearlyMLPCAOutput:
 
 
 # ---------------------------------------------------------------------------
-# 1. Historical Yearly Data Loading, Performance, Risk & Mix Profiles
+# 1. PAGE 1 ENGINE (YEARLY DATA): Historical Performance, Risk & Mix Profiles
 # ---------------------------------------------------------------------------
 def load_asset_mix_weights(
     case_study_source: Union[str, Path, BinaryIO] = "Case Study.xlsx",
@@ -171,7 +189,7 @@ def load_and_prepare_data(
     include_ytd: bool = False,
     prorate_ytd_funding: bool = False,
 ) -> PortfolioDataset:
-    """Load Excel sheets, align yearly CAD returns, and compute mix returns."""
+    """Load Excel sheets, align yearly CAD returns, and compute mix returns (Page 1)."""
     weights_df = load_asset_mix_weights(case_study_source)
     ref_df = pd.read_excel(case_study_source, sheet_name="Reference Index and Funding")
     etf_yr = pd.read_excel(etf_returns_source, sheet_name="Yearly_Returns_CAD")
@@ -240,7 +258,7 @@ def compute_summary_metrics(
     reference_col: str = REFERENCE_COL,
     rf_col: str = RF_COL,
 ) -> pd.DataFrame:
-    """Compute comprehensive absolute and benchmark-relative historical risk/return metrics."""
+    """Compute absolute and benchmark-relative yearly historical risk/return metrics."""
     ref = yearly_df[reference_col]
     rf = yearly_df[rf_col]
     ref_cum = float((1.0 + ref).prod() - 1.0)
@@ -457,109 +475,181 @@ def compute_funding_drag(
     return out
 
 
-def get_stress_years_table(
-    yearly_df: pd.DataFrame,
-    portfolios: List[str],
-    stress_years: Optional[List[str]] = None,
-) -> pd.DataFrame:
-    """Filter yearly returns to key historical stress and regime years."""
-    if stress_years is None:
-        stress_years = ["2011", "2013", "2018", "2020", "2021", "2022", "2024", "2026 YTD (Jan–Sep)"]
-    sub = yearly_df.loc[yearly_df["Year"].isin(stress_years), ["Year"] + portfolios + [FUNDING_COL]].copy()
-    return sub.reset_index(drop=True)
+# ---------------------------------------------------------------------------
+# 2. MONTHLY DATA LOADER (SHARED BY PAGES 2 & 3)
+# ---------------------------------------------------------------------------
+def load_monthly_portfolio_data(
+    case_study_source: Union[str, Path, BinaryIO] = "Case Study.xlsx",
+    etf_returns_source: Union[str, Path, BinaryIO] = "etf_monthly_and_yearly_total_returns.xlsx",
+    include_ytd: bool = True,
+) -> MonthlyPortfolioDataset:
+    """Load monthly CAD returns, compute portfolio mixes & engineer rolling macro features.
+
+    Parameters
+    ----------
+    include_ytd : bool, default True
+        If True, includes all 213 months (Jan 2009–Sep 2026).
+        If False, restricts to the 204 full-year months (Jan 2009–Dec 2025).
+    """
+    weights_df = load_asset_mix_weights(case_study_source)
+    ref_yr = pd.read_excel(case_study_source, sheet_name="Reference Index and Funding")
+    ref_yr["Year_Int"] = ref_yr["Year"].astype(str).str.extract(r"(\d{4})")[0].astype(int)
+    fund_map = dict(zip(ref_yr["Year_Int"], ref_yr["Funding rate (+30bp)"].astype(float)))
+
+    mo = pd.read_excel(etf_returns_source, sheet_name="Monthly_Returns_CAD")
+    mo["Date"] = pd.to_datetime(mo["Date"])
+    mo["Year_Int"] = mo["Date"].dt.year
+
+    if not include_ytd:
+        mo = mo.loc[mo["Year_Int"] <= 2025].reset_index(drop=True)
+
+    mo["Funding_Ann"] = mo["Year_Int"].map(fund_map)
+    mo[FUNDING_COL] = mo["Funding_Ann"] / 12.0
+
+    for asset, ticker in ASSET_TO_ETF_MAP.items():
+        mo[asset] = mo[ticker].astype(float)
+
+    mix_names = weights_df.index.tolist()
+    for mix in mix_names:
+        w = weights_df.loc[mix]
+        mo[mix] = sum(mo[asset] * float(w[asset]) for asset in weights_df.columns)
+
+    # Monthly 70/30 Reference Proxy = 70% Global Equity (ACWI) + 30% Gov Bond (XGB.TO)
+    mo[REFERENCE_PROXY_COL] = 0.70 * mo["Public Equities"] + 0.30 * mo["Government Bond"]
+
+    # Rolling macro & cross-asset signals for ML (Page 3)
+    mo["Eq_Mom_12M"] = (1.0 + mo["Public Equities"]).rolling(12).apply(np.prod, raw=True) - 1.0
+    mo["Bond_Mom_12M"] = (1.0 + mo["Government Bond"]).rolling(12).apply(np.prod, raw=True) - 1.0
+    mo["Comm_Mom_12M"] = (1.0 + mo["Commodity"]).rolling(12).apply(np.prod, raw=True) - 1.0
+    mo["Eq_Vol_6M"] = mo["Public Equities"].rolling(6).std() * np.sqrt(12.0)
+    mo["Eq_Bond_Corr_12M"] = mo["Public Equities"].rolling(12).corr(mo["Government Bond"])
+    mo["Funding_Rate"] = mo["Funding_Ann"]
+
+    for mix in mix_names:
+        r12_m = (1.0 + mo[mix]).rolling(12).apply(np.prod, raw=True) - 1.0
+        r12_ref = (1.0 + mo[REFERENCE_PROXY_COL]).rolling(12).apply(np.prod, raw=True) - 1.0
+        mo[f"{mix}_Act12M"] = r12_m - r12_ref
+
+    return MonthlyPortfolioDataset(
+        weights_df=weights_df,
+        monthly_df=mo,
+        mix_names=mix_names,
+        all_portfolios=mix_names + [REFERENCE_PROXY_COL],
+        include_ytd=include_ytd,
+        n_months=len(mo),
+    )
 
 
 # ---------------------------------------------------------------------------
-# 2. Forward Potential Gain/Loss Range Simulation Engine (Yearly Calibration)
+# 3. PAGE 2 ENGINE (MONTHLY DATA): Future Potential Gain/Loss Range Simulator
 # ---------------------------------------------------------------------------
-def run_forward_simulation(
-    yearly_df: pd.DataFrame,
+def run_monthly_forward_simulation(
+    monthly_df: pd.DataFrame,
     weights_df: pd.DataFrame,
     horizon_years: int = 5,
     n_sims: int = 10000,
     method: str = "student_t",
     funding_rate: float = 0.0303,
     vol_multiplier: float = 1.0,
+    block_size: int = 3,
     seed: int = 42,
-) -> SimulationOutput:
-    """Simulate future multi-year absolute and active gain/loss ranges vs. 70/30."""
+) -> MonthlySimulationOutput:
+    """Simulate future monthly-step total returns, active spreads & intra-horizon Max DD.
+
+    Parameters
+    ----------
+    method : {'student_t', 'block_bootstrap', 'monte_carlo'}
+        - 'student_t': Correlated monthly multivariate Student-t (df=6) capturing fat tails.
+        - 'block_bootstrap': Contiguous monthly block resampling (preserves vol clustering).
+        - 'monte_carlo': Correlated monthly multivariate Gaussian.
+    funding_rate : float
+        Assumed forward annual CAD funding rate (applied monthly as funding_rate / 12).
+    vol_multiplier : float
+        Covariance/dispersion stress multiplier (1.0 = historical monthly baseline).
+    """
     rng = np.random.default_rng(seed)
-    sim_cols = INVESTABLE_ASSETS + [REFERENCE_COL]
-    hist_df = (
-        yearly_df.loc[~yearly_df["Is_YTD"], sim_cols]
-        if "Is_YTD" in yearly_df.columns
-        else yearly_df[sim_cols]
-    )
+    n_months = int(horizon_years * 12)
+    hist = monthly_df[INVESTABLE_ASSETS].values  # shape (T, 5)
+    T = len(hist)
 
     if method in ("student_t", "monte_carlo"):
-        mu = hist_df.mean().values
-        cov = hist_df.cov().values * (vol_multiplier ** 2)
+        mu = hist.mean(axis=0)
+        cov = np.cov(hist, rowvar=False, ddof=1) * (vol_multiplier ** 2)
         if method == "student_t":
-            df_t = 7.0
+            df_t = 6.0
             cov_scale = cov * (df_t - 2.0) / df_t
-            z = rng.multivariate_normal(np.zeros(len(sim_cols)), cov_scale, size=(n_sims, horizon_years))
-            chi2 = rng.chisquare(df_t, size=(n_sims, horizon_years, 1))
+            z = rng.multivariate_normal(np.zeros(len(INVESTABLE_ASSETS)), cov_scale, size=(n_sims, n_months))
+            chi2 = rng.chisquare(df_t, size=(n_sims, n_months, 1))
             draws = mu + z / np.sqrt(chi2 / df_t)
         else:
-            draws = rng.multivariate_normal(mu, cov, size=(n_sims, horizon_years))
-    elif method == "bootstrap":
-        hist_mat = hist_df.values
+            draws = rng.multivariate_normal(mu, cov, size=(n_sims, n_months))
+    elif method == "block_bootstrap":
+        hist_adj = hist.copy()
         if vol_multiplier != 1.0:
-            mean_vec = hist_mat.mean(axis=0, keepdims=True)
-            hist_mat = mean_vec + (hist_mat - mean_vec) * vol_multiplier
-        idx = rng.integers(0, len(hist_mat), size=(n_sims, horizon_years))
-        draws = hist_mat[idx]
+            mean_vec = hist_adj.mean(axis=0, keepdims=True)
+            hist_adj = mean_vec + (hist_adj - mean_vec) * vol_multiplier
+        b_len = max(1, min(int(block_size), T - 1))
+        n_blocks = int(np.ceil(n_months / b_len))
+        starts = rng.integers(0, T - b_len + 1, size=(n_sims, n_blocks))
+        offsets = np.arange(b_len)[None, None, :]
+        idx = (starts[:, :, None] + offsets).reshape(n_sims, n_blocks * b_len)[:, :n_months]
+        draws = hist_adj[idx]
     else:
-        raise ValueError(f"Unsupported simulation method: {method}")
+        raise ValueError(f"Unsupported monthly simulation method: {method}")
 
-    asset_draws = draws[:, :, : len(INVESTABLE_ASSETS)]
-    ref_yr = np.clip(draws[:, :, -1], -0.95, None)
-    ref_paths = np.concatenate([np.ones((n_sims, 1)), np.cumprod(1.0 + ref_yr, axis=1)], axis=1)
+    # Monthly 70/30 Reference Proxy = 30% Gov Bond (idx 0) + 70% Public Equities (idx 1)
+    w_ref = np.array([0.30, 0.70, 0.0, 0.0, 0.0])
+    ref_m = np.clip(np.tensordot(draws, w_ref, axes=([2], [0])), -0.95, None)
+    ref_paths = np.concatenate([np.ones((n_sims, 1)), np.cumprod(1.0 + ref_m, axis=1)], axis=1)
     ref_cum = ref_paths[:, -1] - 1.0
 
+    fund_m = funding_rate / 12.0
     terminal_returns: Dict[str, np.ndarray] = {}
     terminal_active: Dict[str, np.ndarray] = {}
+    max_drawdowns: Dict[str, np.ndarray] = {}
     fan_rows: List[Dict[str, Any]] = []
     summary_rows: List[Dict[str, Any]] = []
 
-    all_ports = weights_df.index.tolist() + [REFERENCE_COL]
+    all_ports = weights_df.index.tolist() + [REFERENCE_PROXY_COL]
 
     for p in all_ports:
-        if p == REFERENCE_COL:
+        if p == REFERENCE_PROXY_COL:
             paths = ref_paths
             cum_ret = ref_cum
             active_cum = np.zeros(n_sims)
         else:
-            w_assets = weights_df.loc[p, INVESTABLE_ASSETS].values.astype(float)
-            w_fund = float(weights_df.loc[p, FUNDING_COL])
-            mix_yr = np.tensordot(asset_draws, w_assets, axes=([2], [0])) + w_fund * funding_rate
-            mix_yr = np.clip(mix_yr, -0.95, None)
-            paths = np.concatenate([np.ones((n_sims, 1)), np.cumprod(1.0 + mix_yr, axis=1)], axis=1)
+            w_a = weights_df.loc[p, INVESTABLE_ASSETS].values.astype(float)
+            w_f = float(weights_df.loc[p, FUNDING_COL])
+            p_m = np.clip(np.tensordot(draws, w_a, axes=([2], [0])) + w_f * fund_m, -0.95, None)
+            paths = np.concatenate([np.ones((n_sims, 1)), np.cumprod(1.0 + p_m, axis=1)], axis=1)
             cum_ret = paths[:, -1] - 1.0
             active_cum = cum_ret - ref_cum
 
+        run_max = np.maximum.accumulate(paths, axis=1)
+        mdd_paths = (paths / run_max - 1.0).min(axis=1)
+
         terminal_returns[p] = cum_ret
         terminal_active[p] = active_cum
+        max_drawdowns[p] = mdd_paths
 
-        for yr in range(horizon_years + 1):
-            w_yr = 100.0 * paths[:, yr]
+        # Monthly wealth fan cone ($100 initial investment)
+        for mo_idx in range(n_months + 1):
+            w_mo = 100.0 * paths[:, mo_idx]
             fan_rows.append(
                 {
                     "Portfolio": p,
-                    "Year": yr,
-                    "P5": float(np.percentile(w_yr, 5)),
-                    "P25": float(np.percentile(w_yr, 25)),
-                    "P50": float(np.percentile(w_yr, 50)),
-                    "P75": float(np.percentile(w_yr, 75)),
-                    "P95": float(np.percentile(w_yr, 95)),
+                    "Month": mo_idx,
+                    "Year_Frac": mo_idx / 12.0,
+                    "P5": float(np.percentile(w_mo, 5)),
+                    "P25": float(np.percentile(w_mo, 25)),
+                    "P50": float(np.percentile(w_mo, 50)),
+                    "P75": float(np.percentile(w_mo, 75)),
+                    "P95": float(np.percentile(w_mo, 95)),
                 }
             )
 
         p5_val = float(np.percentile(cum_ret, 5))
         cvar_95 = float(cum_ret[cum_ret <= p5_val].mean())
-        ann_p5 = float((1.0 + p5_val) ** (1.0 / horizon_years) - 1.0)
-        ann_med = float((1.0 + float(np.percentile(cum_ret, 50))) ** (1.0 / horizon_years) - 1.0)
-        ann_p95 = float((1.0 + float(np.percentile(cum_ret, 95))) ** (1.0 / horizon_years) - 1.0)
 
         summary_rows.append(
             {
@@ -570,45 +660,47 @@ def run_forward_simulation(
                 "P75": float(np.percentile(cum_ret, 75)),
                 "P95 (Bull)": float(np.percentile(cum_ret, 95)),
                 "CVaR 95%": cvar_95,
-                "Ann. P5": ann_p5,
-                "Ann. Median": ann_med,
-                "Ann. P95": ann_p95,
+                "Median MaxDD": float(np.percentile(mdd_paths, 50)),
+                "P5 MaxDD (Stress)": float(np.percentile(mdd_paths, 5)),
                 "Prob > 0%": float((cum_ret > 0).mean()),
-                "Active P5": float(np.percentile(active_cum, 5)) if p != REFERENCE_COL else 0.0,
-                "Active Median": float(np.percentile(active_cum, 50)) if p != REFERENCE_COL else 0.0,
-                "Active P95": float(np.percentile(active_cum, 95)) if p != REFERENCE_COL else 0.0,
-                "Prob Beat 70/30": float((active_cum > 0).mean()) if p != REFERENCE_COL else np.nan,
+                "Active P5": float(np.percentile(active_cum, 5)) if p != REFERENCE_PROXY_COL else 0.0,
+                "Active Median": float(np.percentile(active_cum, 50)) if p != REFERENCE_PROXY_COL else 0.0,
+                "Active P95": float(np.percentile(active_cum, 95)) if p != REFERENCE_PROXY_COL else 0.0,
+                "Prob Beat 70/30": float((active_cum > 0).mean()) if p != REFERENCE_PROXY_COL else np.nan,
             }
         )
 
-    return SimulationOutput(
+    return MonthlySimulationOutput(
         summary_df=pd.DataFrame(summary_rows).set_index("Portfolio"),
         terminal_returns=terminal_returns,
         terminal_active=terminal_active,
+        max_drawdowns=max_drawdowns,
         fan_df=pd.DataFrame(fan_rows),
         horizon_years=horizon_years,
+        horizon_months=n_months,
         n_sims=n_sims,
         method=method,
         funding_rate=funding_rate,
+        calibration_months=T,
     )
 
 
-def compute_funding_sensitivity(
-    yearly_df: pd.DataFrame,
+def compute_monthly_funding_sensitivity(
+    monthly_df: pd.DataFrame,
     weights_df: pd.DataFrame,
     horizon_years: int = 1,
     method: str = "student_t",
     rates: Optional[List[float]] = None,
-    n_sims: int = 6000,
+    n_sims: int = 5000,
     seed: int = 42,
 ) -> pd.DataFrame:
-    """Sweep expected funding rates to measure active median & win-probability sensitivity."""
+    """Sweep forward funding rates under monthly-step simulation."""
     if rates is None:
         rates = [0.005, 0.0144, 0.025, 0.0303, 0.04, 0.05, 0.06]
     rows: List[Dict[str, Any]] = []
     for fr in rates:
-        sim = run_forward_simulation(
-            yearly_df,
+        sim = run_monthly_forward_simulation(
+            monthly_df,
             weights_df,
             horizon_years=horizon_years,
             n_sims=n_sims,
@@ -624,6 +716,7 @@ def compute_funding_sensitivity(
                     "Portfolio": mix,
                     "Median Return": float(s["P50 (Median)"]),
                     "P5 (Bear)": float(s["P5 (Bear)"]),
+                    "P5 MaxDD (Stress)": float(s["P5 MaxDD (Stress)"]),
                     "Active Median": float(s["Active Median"]),
                     "Active P5": float(s["Active P5"]),
                     "Active P95": float(s["Active P95"]),
@@ -634,84 +727,109 @@ def compute_funding_sensitivity(
 
 
 # ---------------------------------------------------------------------------
-# 3. Machine Learning Pattern & Signal Detection Engine (Strictly Yearly Data)
+# 4. PAGE 3 ENGINE (MONTHLY DATA): Machine Learning Pattern & Signal Detection
 # ---------------------------------------------------------------------------
-def run_yearly_ml_regime_detection(
-    yearly_df: pd.DataFrame,
+def run_monthly_ml_regime_detection(
+    monthly_df: pd.DataFrame,
     mix_names: List[str],
+    n_regimes: int = 3,
     random_state: int = 42,
-) -> YearlyMLRegimeOutput:
-    """Cluster calendar years into 3 macro regimes via K-Means on yearly returns & funding."""
-    reg_cols = ["Public Equities", "Government Bond", "Commodity", FUNDING_COL]
-    df = yearly_df[["Year"] + reg_cols + mix_names + [REFERENCE_COL]].copy().reset_index(drop=True)
+) -> MLRegimeOutput:
+    """Detect latent macro market regimes using Gaussian Mixture Modeling (GMM) on monthly data."""
+    reg_cols = [
+        "Eq_Mom_12M",
+        "Bond_Mom_12M",
+        "Comm_Mom_12M",
+        "Eq_Vol_6M",
+        "Eq_Bond_Corr_12M",
+        "Funding_Rate",
+    ]
+    keep_cols = ["Date"] + reg_cols + mix_names + [REFERENCE_PROXY_COL]
+    reg_df = monthly_df[keep_cols].dropna().copy().reset_index(drop=True)
 
-    X = StandardScaler().fit_transform(df[reg_cols].values)
-    km = KMeans(n_clusters=3, n_init=30, random_state=random_state)
-    df["Cluster"] = km.fit_predict(X)
+    X = StandardScaler().fit_transform(reg_df[reg_cols].values)
+    gmm = GaussianMixture(
+        n_components=n_regimes,
+        covariance_type="full",
+        random_state=random_state,
+        n_init=15,
+    )
+    reg_df["Cluster"] = gmm.fit_predict(X)
+    probs = gmm.predict_proba(X)
 
-    centroids_raw = df.groupby("Cluster")[reg_cols].mean()
+    centroids_raw = reg_df.groupby("Cluster")[reg_cols].mean()
 
-    # Deterministic economic labeling of yearly regimes:
-    # 1. Highest Commodity return -> Inflation / Commodity Shock
-    # 2. Highest Funding Rate among remaining -> Higher-Rate / Equity Boom
-    # 3. Remaining -> Low-Rate / Steady Growth
-    infl_c = int(centroids_raw["Commodity"].idxmax())
-    remaining = [int(c) for c in centroids_raw.index if int(c) != infl_c]
-    high_rate_c = int(centroids_raw.loc[remaining, FUNDING_COL].idxmax())
-    low_rate_c = [c for c in remaining if c != high_rate_c][0]
+    # Deterministic economic labeling of the 3 clusters
+    high_rate_c = int(centroids_raw["Funding_Rate"].idxmax())
+    remaining = [int(c) for c in centroids_raw.index if int(c) != high_rate_c]
+    low_corr_c = int(centroids_raw.loc[remaining, "Eq_Bond_Corr_12M"].idxmin())
+    boom_c = [c for c in remaining if c != low_corr_c][0]
 
     label_map = {
-        low_rate_c: "Low-Rate / Steady Growth",
-        infl_c: "Inflation / Commodity Shock",
-        high_rate_c: "Higher-Rate / Equity Boom",
+        low_corr_c: "Low-Rate / Bond-Diversified",
+        boom_c: "Reflationary / Low-Vol Boom",
+        high_rate_c: "Higher-Rate / Positive Corr",
     }
 
-    df["Regime"] = df["Cluster"].map(label_map)
-    centroids_df = centroids_raw.rename(index=label_map).reindex(YEARLY_REGIME_ORDER)
+    reg_df["Regime"] = reg_df["Cluster"].map(label_map)
+    for cid, lbl in label_map.items():
+        reg_df[f"Prob_{lbl}"] = probs[:, cid]
+    reg_df["Confidence"] = probs.max(axis=1)
+
+    centroids_df = centroids_raw.rename(index=label_map).reindex(REGIME_ORDER)
 
     perf_rows: List[Dict[str, Any]] = []
-    all_ports = mix_names + [REFERENCE_COL]
-    for lbl in YEARLY_REGIME_ORDER:
-        sub = df[df["Regime"] == lbl]
+    all_ports = mix_names + [REFERENCE_PROXY_COL]
+    for lbl in REGIME_ORDER:
+        sub = reg_df[reg_df["Regime"] == lbl]
         if sub.empty:
             continue
-        yrs_txt = ", ".join(sub["Year"].tolist())
         for p in all_ports:
-            mean_ret = float(sub[p].mean())
-            act_mean = float((sub[p] - sub[REFERENCE_COL]).mean())
-            win_rate = float((sub[p] > sub[REFERENCE_COL]).mean()) if p != REFERENCE_COL else np.nan
+            ann_ret = float((1.0 + sub[p].mean()) ** 12 - 1.0)
+            ann_vol = float(sub[p].std(ddof=1) * np.sqrt(12.0))
+            act_ann = float((sub[p] - sub[REFERENCE_PROXY_COL]).mean() * 12.0)
+            win_rate = float((sub[p] > sub[REFERENCE_PROXY_COL]).mean()) if p != REFERENCE_PROXY_COL else np.nan
             perf_rows.append(
                 {
                     "Regime": lbl,
-                    "Years Count": len(sub),
-                    "Years Included": yrs_txt,
+                    "Months": len(sub),
+                    "Share of Sample": len(sub) / len(reg_df),
                     "Portfolio": p,
-                    "Mean Annual Return": mean_ret,
-                    "Mean Active vs 70/30": act_mean,
-                    "Beat 70/30 Rate": win_rate,
+                    "Ann. Return": ann_ret,
+                    "Ann. Volatility": ann_vol,
+                    "Ann. Active vs 70/30": act_ann,
+                    "Monthly Beat Rate": win_rate,
                 }
             )
 
-    latest = df.iloc[-1]
-    return YearlyMLRegimeOutput(
-        timeline_df=df,
+    reg_seq = reg_df["Regime"].values
+    trans_mat = pd.crosstab(
+        pd.Series(reg_seq[:-1], name="From"),
+        pd.Series(reg_seq[1:], name="To"),
+        normalize="index",
+    ).reindex(index=REGIME_ORDER, columns=REGIME_ORDER, fill_value=0.0)
+
+    latest = reg_df.iloc[-1]
+    return MLRegimeOutput(
+        timeline_df=reg_df,
         conditional_perf_df=pd.DataFrame(perf_rows),
         centroids_df=centroids_df,
-        latest_year=str(latest["Year"]),
+        transition_matrix=trans_mat,
         latest_regime=str(latest["Regime"]),
+        latest_confidence=float(latest["Confidence"]),
+        latest_date=pd.Timestamp(latest["Date"]),
     )
 
 
-def run_yearly_ml_anomaly_detection(
-    yearly_df: pd.DataFrame,
-    contamination: float = 0.15,
+def run_monthly_ml_anomaly_detection(
+    monthly_df: pd.DataFrame,
+    contamination: float = 0.07,
     random_state: int = 42,
-) -> YearlyMLAnomalyOutput:
-    """Detect tail-risk & cross-asset dislocation years via Isolation Forest on yearly data."""
-    feat_base = INVESTABLE_ASSETS + [FUNDING_COL]
-    anom_df = yearly_df[["Year"] + feat_base].copy().reset_index(drop=True)
+) -> MLAnomalyOutput:
+    """Detect tail-risk shocks and cross-asset anomalies via Isolation Forest on monthly data."""
+    anom_df = monthly_df[["Date"] + INVESTABLE_ASSETS].copy().reset_index(drop=True)
     anom_df["Cross_Asset_Disp"] = anom_df[INVESTABLE_ASSETS].std(axis=1)
-    feat_cols = feat_base + ["Cross_Asset_Disp"]
+    feat_cols = INVESTABLE_ASSETS + ["Cross_Asset_Disp"]
 
     X = StandardScaler().fit_transform(anom_df[feat_cols].values)
     iso = IsolationForest(contamination=contamination, random_state=random_state)
@@ -720,114 +838,109 @@ def run_yearly_ml_anomaly_detection(
 
     top_anomalies = (
         anom_df.sort_values("Anomaly_Score", ascending=False)
-        .head(6)
+        .head(10)
         .reset_index(drop=True)
     )
     latest = anom_df.iloc[-1]
-    return YearlyMLAnomalyOutput(
+    return MLAnomalyOutput(
         timeline_df=anom_df,
         top_anomalies_df=top_anomalies,
         n_flagged=int(anom_df["Anomaly_Flag"].sum()),
-        latest_year=str(latest["Year"]),
+        latest_date=pd.Timestamp(latest["Date"]),
         latest_score=float(latest["Anomaly_Score"]),
         latest_flagged=bool(latest["Anomaly_Flag"]),
     )
 
 
-def run_yearly_ml_driver_signals(
-    yearly_df: pd.DataFrame,
+def run_monthly_ml_driver_signals(
+    monthly_df: pd.DataFrame,
     mix_names: List[str],
     random_state: int = 42,
-) -> YearlyMLDriverOutput:
-    """Estimate yearly macro signal sensitivities (RidgeCV + LOOCV & Random Forest)."""
-    macro_cols = ["Public Equities", "Government Bond", "Commodity", FUNDING_COL]
+) -> MLDriverOutput:
+    """Quantify macro signal drivers of 12M rolling active returns via Random Forest + Z-scores."""
+    driver_cols = [
+        "Funding_Rate",
+        "Eq_Bond_Corr_12M",
+        "Comm_Mom_12M",
+        "Bond_Mom_12M",
+        "Eq_Mom_12M",
+        "Eq_Vol_6M",
+    ]
     nice_names = {
-        "Public Equities": "Global Equity Return (ACWI)",
-        "Government Bond": "Gov Bond Return (XGB.TO)",
-        "Commodity": "Commodity Return (DBC)",
-        FUNDING_COL: "Funding Rate (+30bp)",
+        "Funding_Rate": "Funding Rate (+30bp)",
+        "Eq_Bond_Corr_12M": "Stock–Bond 12M Corr",
+        "Comm_Mom_12M": "Commodity 12M Mom",
+        "Bond_Mom_12M": "Bond 12M Mom",
+        "Eq_Mom_12M": "Equity 12M Mom",
+        "Eq_Vol_6M": "Equity 6M Realized Vol",
     }
 
-    df = yearly_df[["Year"] + macro_cols + mix_names + [REFERENCE_COL]].copy().reset_index(drop=True)
-    scaler = StandardScaler()
-    X = scaler.fit_transform(df[macro_cols].values)
+    target_cols = [f"{m}_Act12M" for m in mix_names]
+    valid = monthly_df[["Date"] + driver_cols + target_cols].dropna().copy().reset_index(drop=True)
 
-    sens_rows: List[Dict[str, Any]] = []
     imp_rows: List[Dict[str, Any]] = []
-    loocv_r2: Dict[str, float] = {}
-
-    alphas = np.logspace(-2, 2, 40)
+    r2_scores: Dict[str, float] = {}
     for mix in mix_names:
-        y = (df[mix] - df[REFERENCE_COL]).values
-        ridge = RidgeCV(alphas=alphas).fit(X, y)
-        loo_preds = cross_val_predict(RidgeCV(alphas=alphas), X, y, cv=LeaveOneOut())
-        loocv_r2[mix] = float(r2_score(y, loo_preds))
-
-        rf = RandomForestRegressor(n_estimators=200, max_depth=3, random_state=random_state).fit(X, y)
-        for col, coef, imp in zip(macro_cols, ridge.coef_, rf.feature_importances_):
-            sens_rows.append(
-                {
-                    "Portfolio": mix,
-                    "Macro Signal": nice_names[col],
-                    "Active Impact (+1σ)": float(coef),
-                }
-            )
+        rf = RandomForestRegressor(n_estimators=200, max_depth=4, random_state=random_state)
+        rf.fit(valid[driver_cols].values, valid[f"{mix}_Act12M"].values)
+        r2_scores[mix] = float(rf.score(valid[driver_cols].values, valid[f"{mix}_Act12M"].values))
+        for col, val in zip(driver_cols, rf.feature_importances_):
             imp_rows.append(
                 {
                     "Portfolio": mix,
-                    "Macro Signal": nice_names[col],
-                    "RF Importance": float(imp),
+                    "Feature": nice_names[col],
+                    "Importance": float(val),
                 }
             )
 
-    latest = df.iloc[-1]
+    latest = valid.iloc[-1]
     sig_rows: List[Dict[str, Any]] = []
-    for col in macro_cols:
-        hist_mean = float(df[col].mean())
-        hist_std = float(df[col].std(ddof=1))
+    for col in driver_cols:
+        hist_mean = float(valid[col].mean())
+        hist_std = float(valid[col].std(ddof=1))
         curr = float(latest[col])
         z = (curr - hist_mean) / hist_std if hist_std > 0 else 0.0
-        state = "Elevated (+)" if z >= 0.75 else ("Depressed (−)" if z <= -0.75 else "Neutral")
+        status = "Elevated (+)" if z >= 0.75 else ("Depressed (−)" if z <= -0.75 else "Neutral")
         sig_rows.append(
             {
                 "Macro Signal": nice_names[col],
                 "Latest Value": curr,
                 "Historical Mean": hist_mean,
                 "Z-Score": z,
-                "Signal State": state,
+                "Signal State": status,
+                "Is_Corr": col == "Eq_Bond_Corr_12M",
             }
         )
 
-    return YearlyMLDriverOutput(
-        sensitivity_df=pd.DataFrame(sens_rows),
+    return MLDriverOutput(
         importance_df=pd.DataFrame(imp_rows),
-        loocv_r2=loocv_r2,
+        r2_scores=r2_scores,
         live_signals_df=pd.DataFrame(sig_rows),
-        latest_year=str(latest["Year"]),
+        latest_date=pd.Timestamp(latest["Date"]),
     )
 
 
-def run_yearly_ml_pca_factors(
-    yearly_df: pd.DataFrame,
+def run_monthly_ml_pca_factors(
+    monthly_df: pd.DataFrame,
     weights_df: pd.DataFrame,
-) -> YearlyMLPCAOutput:
-    """Extract 3 sign-aligned orthogonal latent risk factors via PCA on yearly returns."""
-    X = StandardScaler().fit_transform(yearly_df[INVESTABLE_ASSETS].values)
+) -> MLPCAOutput:
+    """Extract 3 sign-aligned orthogonal latent risk factors via PCA on monthly returns."""
+    X = StandardScaler().fit_transform(monthly_df[INVESTABLE_ASSETS].values)
     pca = PCA(n_components=3).fit(X)
     comps = pca.components_.copy()
 
-    # Deterministic sign alignment
+    # Sign-align for economic interpretability
     if comps[0, 1] < 0:  # PC1 positive on Public Equities
         comps[0] *= -1
     if comps[1, 2] < 0:  # PC2 positive on Commodity
         comps[1] *= -1
-    if comps[2, 4] < 0:  # PC3 positive on Real Estate
+    if comps[2, 0] < 0:  # PC3 positive on Government Bond
         comps[2] *= -1
 
     factor_names = [
         f"PC1: Risk-On / Growth ({pca.explained_variance_ratio_[0]:.1%})",
-        f"PC2: Inflation / Commodity vs Bonds ({pca.explained_variance_ratio_[1]:.1%})",
-        f"PC3: Real Estate / Hard Assets ({pca.explained_variance_ratio_[2]:.1%})",
+        f"PC2: Inflation / Commodity ({pca.explained_variance_ratio_[1]:.1%})",
+        f"PC3: Rates / Duration ({pca.explained_variance_ratio_[2]:.1%})",
     ]
 
     asset_loadings = pd.DataFrame(comps.T, index=INVESTABLE_ASSETS, columns=factor_names)
@@ -836,30 +949,135 @@ def run_yearly_ml_pca_factors(
     for mix in weights_df.index:
         w = weights_df.loc[mix, INVESTABLE_ASSETS].values.astype(float)
         port_exposures[mix] = w @ comps.T
-    port_exposures[REFERENCE_COL] = np.array([0.30, 0.70, 0.0, 0.0, 0.0]) @ comps.T
+    port_exposures[REFERENCE_PROXY_COL] = np.array([0.30, 0.70, 0.0, 0.0, 0.0]) @ comps.T
 
-    return YearlyMLPCAOutput(
+    return MLPCAOutput(
         explained_variance=pd.Series(pca.explained_variance_ratio_, index=factor_names),
         asset_loadings_df=asset_loadings,
         portfolio_exposures_df=pd.DataFrame(port_exposures, index=factor_names).T,
     )
 
 
+
+
+# ---------------------------------------------------------------------------
+# 1B. PAGE 1 REGIME ENGINE (YEARLY DATA): 4 Economic Regimes & High/Low Vol
+# ---------------------------------------------------------------------------
+ECON_REGIME_ORDER: List[str] = [
+    "High Growth / Low Inflation (Goldilocks)",
+    "High Growth / High Inflation (Reflation)",
+    "Low Growth / Low Inflation (Slowdown)",
+    "Low Growth / High Inflation (Stagflation)",
+]
+
+VOL_REGIME_ORDER: List[str] = [
+    "Low Volatility",
+    "High Volatility",
+]
+
+
+@dataclass
+class Page1RegimeOutput:
+    """Container for Page 1 4-Quadrant Economic Regimes and High/Low Vol Regimes."""
+
+    yearly_classified_df: pd.DataFrame
+    econ_summary_df: pd.DataFrame
+    vol_summary_df: pd.DataFrame
+    growth_median: float
+    inflation_median: float
+    vol_median: float
+
+
+def compute_economic_and_vol_regimes(
+    yearly_df: pd.DataFrame,
+    monthly_df: pd.DataFrame,
+    portfolios: List[str],
+    reference_col: str = REFERENCE_COL,
+) -> Page1RegimeOutput:
+    """Classify each calendar year into 4 Growth x Inflation regimes and High/Low Vol regimes.
+
+    - Growth Proxy: Public Equities (ACWI) annual return vs. sample median.
+    - Inflation Proxy: Commodity (DBC) annual return vs. sample median.
+    - Volatility Proxy: Within-year annualized realized volatility of the 70/30 monthly proxy
+      vs. sample median.
+    """
+    df = yearly_df.copy()
+    df["Year_Int"] = df["Year"].str.extract(r"(\d{4})")[0].astype(int)
+
+    # Within-year annualized realized volatility of 70/30 monthly proxy
+    yr_vol = monthly_df.groupby("Year_Int")[REFERENCE_PROXY_COL].std(ddof=1) * np.sqrt(12.0)
+    df["Realized_Vol"] = df["Year_Int"].map(yr_vol)
+
+    growth_med = float(df["Public Equities"].median())
+    infl_med = float(df["Commodity"].median())
+    vol_med = float(df["Realized_Vol"].median())
+
+    def _econ_label(row: pd.Series) -> str:
+        hi_g = row["Public Equities"] >= growth_med
+        hi_i = row["Commodity"] >= infl_med
+        if hi_g and not hi_i:
+            return "High Growth / Low Inflation (Goldilocks)"
+        if hi_g and hi_i:
+            return "High Growth / High Inflation (Reflation)"
+        if not hi_g and not hi_i:
+            return "Low Growth / Low Inflation (Slowdown)"
+        return "Low Growth / High Inflation (Stagflation)"
+
+    df["Econ_Regime"] = df.apply(_econ_label, axis=1)
+    df["Vol_Regime"] = np.where(df["Realized_Vol"] >= vol_med, "High Volatility", "Low Volatility")
+
+    def _summarize(group_col: str, order: List[str]) -> pd.DataFrame:
+        rows: List[Dict[str, Any]] = []
+        for reg in order:
+            sub = df[df[group_col] == reg]
+            if sub.empty:
+                continue
+            yrs_str = ", ".join(sub["Year"].tolist())
+            avg_vol = float(sub["Realized_Vol"].mean())
+            for p in portfolios:
+                mean_r = float(sub[p].mean())
+                act_r = float((sub[p] - sub[reference_col]).mean())
+                win_r = float((sub[p] > sub[reference_col]).mean()) if p != reference_col else np.nan
+                rows.append(
+                    {
+                        "Regime": reg,
+                        "Years Count": len(sub),
+                        "Years": yrs_str,
+                        "Avg Realized Vol": avg_vol,
+                        "Portfolio": p,
+                        "Mean Annual Return": mean_r,
+                        "Mean Active vs 70/30": act_r,
+                        "Beat 70/30 Rate": win_r,
+                    }
+                )
+        return pd.DataFrame(rows)
+
+    return Page1RegimeOutput(
+        yearly_classified_df=df,
+        econ_summary_df=_summarize("Econ_Regime", ECON_REGIME_ORDER),
+        vol_summary_df=_summarize("Vol_Regime", VOL_REGIME_ORDER),
+        growth_median=growth_med,
+        inflation_median=infl_med,
+        vol_median=vol_med,
+    )
+
+
 if __name__ == "__main__":
-    ds = load_and_prepare_data(include_ytd=False)
-    print("=== PAGE 1: HISTORICAL YEARLY PERFORMANCE & RISK (2009–2025) ===")
-    m = compute_summary_metrics(ds.yearly_df, ds.all_portfolios, ds.n_years_cagr)
-    print(m[["CAGR", "Volatility", "Sharpe Ratio", "Sortino Ratio", "Max Yearly Drawdown", "Active CAGR", "Tracking Error", "Info Ratio (Arith)"]].to_string(float_format=lambda x: f"{x:.4f}"))
+    ds_yr = load_and_prepare_data(include_ytd=False)
+    print("=== PAGE 1 (YEARLY DATA: 2009–2025) ===")
+    m_yr = compute_summary_metrics(ds_yr.yearly_df, ds_yr.all_portfolios, ds_yr.n_years_cagr)
+    print(m_yr[["CAGR", "Volatility", "Sharpe Ratio", "Max Yearly Drawdown", "Active CAGR", "Tracking Error"]].to_string(float_format=lambda x: f"{x:.4f}"))
 
-    print("\n=== PAGE 2: FORWARD 5-YEAR GAIN/LOSS RANGE (Student-t, Funding=3.03%) ===")
-    sim5 = run_forward_simulation(ds.yearly_df, ds.weights_df, horizon_years=5, funding_rate=0.0303)
-    print(sim5.summary_df[["P5 (Bear)", "P50 (Median)", "P95 (Bull)", "Active P5", "Active Median", "Active P95", "Prob Beat 70/30"]].to_string(float_format=lambda x: f"{x:.2%}"))
+    ds_mo = load_monthly_portfolio_data(include_ytd=True)
+    print(f"\n=== PAGE 2 (MONTHLY DATA: {ds_mo.n_months} Months, 5Y Student-t, Funding=3.03%) ===")
+    sim5 = run_monthly_forward_simulation(ds_mo.monthly_df, ds_mo.weights_df, horizon_years=5, funding_rate=0.0303)
+    print(sim5.summary_df[["P5 (Bear)", "P50 (Median)", "P95 (Bull)", "P5 MaxDD (Stress)", "Active P5", "Active Median", "Active P95", "Prob Beat 70/30"]].to_string(float_format=lambda x: f"{x:.2%}"))
 
-    print("\n=== PAGE 3: YEARLY ML REGIMES, ANOMALIES, SIGNALS & PCA ===")
-    reg = run_yearly_ml_regime_detection(ds.yearly_df, ds.mix_names)
-    anom = run_yearly_ml_anomaly_detection(ds.yearly_df)
-    drv = run_yearly_ml_driver_signals(ds.yearly_df, ds.mix_names)
-    pca_out = run_yearly_ml_pca_factors(ds.yearly_df, ds.weights_df)
-    print(f"Latest Year ({reg.latest_year}) Regime: {reg.latest_regime}")
-    print(f"Flagged Anomaly Years ({anom.n_flagged}/{len(ds.yearly_df)}):", anom.timeline_df.loc[anom.timeline_df["Anomaly_Flag"], "Year"].tolist())
-    print(f"Yearly PCA Explained Variance (3 factors): {pca_out.explained_variance.sum():.1%}")
+    print(f"\n=== PAGE 3 (MONTHLY ML ENGINE: {ds_mo.n_months} Months) ===")
+    reg = run_monthly_ml_regime_detection(ds_mo.monthly_df, ds_mo.mix_names)
+    anom = run_monthly_ml_anomaly_detection(ds_mo.monthly_df)
+    drv = run_monthly_ml_driver_signals(ds_mo.monthly_df, ds_mo.mix_names)
+    pca_out = run_monthly_ml_pca_factors(ds_mo.monthly_df, ds_mo.weights_df)
+    print(f"Latest ML Regime ({reg.latest_date.strftime('%Y-%m')}): {reg.latest_regime} ({reg.latest_confidence:.1%} conf)")
+    print(f"Anomaly Flagged Months: {anom.n_flagged}/{ds_mo.n_months} | Latest Score: {anom.latest_score:+.3f} (Flagged={anom.latest_flagged})")
+    print(f"Monthly PCA Variance Explained (3 factors): {pca_out.explained_variance.sum():.1%}")
