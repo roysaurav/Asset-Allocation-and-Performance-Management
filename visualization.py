@@ -956,6 +956,225 @@ def make_monthly_pca_exposure_chart(pca_out: calc.MLPCAOutput) -> go.Figure:
     return fig
 
 
+
+
+def make_tree_bucket_prediction_chart(tree_out: calc.TreeBucketRegressionOutput) -> go.Figure:
+    """Bar chart comparing live predicted forward return bucket (1–5) & implied return across portfolios."""
+    df = tree_out.summary_df
+    ports = df.index.tolist()
+    short_p = ["70/30 Ref (Mo.)" if p == calc.REFERENCE_PROXY_COL else p for p in ports]
+    ret_col = f"Implied {tree_out.forward_months}M Return"
+
+    fig = go.Figure()
+    fig.add_trace(
+        go.Bar(
+            x=short_p,
+            y=df["Predicted Bucket (1–5)"].values,
+            marker_color=[PORTFOLIO_COLORS.get(p, "#334155") for p in ports],
+            text=[
+                f"{b:.2f} / 5.0<br>({r:+.2%})"
+                for b, r in zip(df["Predicted Bucket (1–5)"].values, df[ret_col].values)
+            ],
+            textposition="outside",
+            hovertemplate="<b>%{x}</b><br>Predicted Bucket: %{y:.2f} / 5.0<extra></extra>",
+        )
+    )
+    fig.add_hline(y=3.0, line_dash="dash", line_color="#64748b", annotation_text="Neutral Bucket (3.0)")
+    _apply_clean_layout(
+        fig,
+        title=f"Tree Regression Forecast ({tree_out.latest_date.strftime('%b %Y')}): Next-{tree_out.forward_months}M Return Bucket (1=Bear → 5=Bull)",
+        xaxis_title="Portfolio",
+        yaxis_title="Predicted Return Bucket (1–5)",
+        height=390,
+        legend_horizontal=False,
+    )
+    fig.update_yaxes(range=[0.8, 5.4])
+    return fig
+
+
+def make_tree_local_waterfall_chart(
+    tree_out: calc.TreeBucketRegressionOutput,
+    focus_portfolio: str,
+    top_n: int = 8,
+) -> go.Figure:
+    """Exact additive tree-path Waterfall chart explaining the latest predicted bucket."""
+    base_val = float(tree_out.summary_df.loc[focus_portfolio, "Base Bucket"])
+    pred_val = float(tree_out.summary_df.loc[focus_portfolio, "Predicted Bucket (1–5)"])
+
+    sub = tree_out.local_contribs_df[tree_out.local_contribs_df["Portfolio"] == focus_portfolio].copy()
+    sub["AbsContrib"] = sub["Contribution (Buckets)"].abs()
+    sub = sub.sort_values("AbsContrib", ascending=False)
+
+    top_df = sub.head(top_n)
+    other_sum = float(sub.iloc[top_n:]["Contribution (Buckets)"].sum()) if len(sub) > top_n else 0.0
+
+    x_labels = ["Base Bucket"] + top_df["Feature"].tolist()
+    y_vals = [base_val] + top_df["Contribution (Buckets)"].tolist()
+    measures = ["absolute"] + ["relative"] * len(top_df)
+
+    if abs(other_sum) > 1e-4:
+        x_labels.append("Other Factors")
+        y_vals.append(other_sum)
+        measures.append("relative")
+
+    x_labels.append("Final Prediction")
+    y_vals.append(pred_val)
+    measures.append("total")
+
+    short_p = "70/30 Ref" if focus_portfolio == calc.REFERENCE_PROXY_COL else focus_portfolio
+    fig = go.Figure(
+        go.Waterfall(
+            orientation="v",
+            measure=measures,
+            x=x_labels,
+            y=y_vals,
+            text=[f"{v:.2f}" if m != "relative" else f"{v:+.2f}" for v, m in zip(y_vals, measures)],
+            textposition="outside",
+            increasing=dict(marker=dict(color="#059669")),
+            decreasing=dict(marker=dict(color="#dc2626")),
+            totals=dict(marker=dict(color=PORTFOLIO_COLORS.get(focus_portfolio, "#0f172a"))),
+            connector=dict(line=dict(color="#cbd5e1", width=1.1)),
+        )
+    )
+    _apply_clean_layout(
+        fig,
+        title=f"Explainable Tree Waterfall ({short_p}, {tree_out.latest_date.strftime('%b %Y')}): FX, Momentum & Macro Drivers",
+        xaxis_title="Factor",
+        yaxis_title="Bucket Score (1–5)",
+        height=410,
+        legend_horizontal=False,
+    )
+    fig.update_yaxes(range=[0.8, 5.2])
+    return fig
+
+
+def make_tree_global_importance_chart(
+    tree_out: calc.TreeBucketRegressionOutput,
+    focus_portfolio: str,
+) -> go.Figure:
+    """Horizontal bar chart of Global Tree Split Importance vs. OOS Permutation Importance."""
+    sub = tree_out.global_importance_df[tree_out.global_importance_df["Portfolio"] == focus_portfolio].copy()
+    sub = sub.sort_values("Tree Split Importance", ascending=True).tail(10)
+
+    short_p = "70/30 Ref" if focus_portfolio == calc.REFERENCE_PROXY_COL else focus_portfolio
+    fig = go.Figure()
+    fig.add_trace(
+        go.Bar(
+            y=sub["Feature"],
+            x=sub["Tree Split Importance"] * 100.0,
+            name="Tree Split Importance (%)",
+            orientation="h",
+            marker_color="#2563eb",
+        )
+    )
+    fig.add_trace(
+        go.Bar(
+            y=sub["Feature"],
+            x=sub["OOS Perm Importance"] * 100.0,
+            name="OOS Permutation Impact",
+            orientation="h",
+            marker_color="#f59e0b",
+        )
+    )
+    _apply_clean_layout(
+        fig,
+        title=f"Global Factor Importance ({short_p}): FX, Momentum & Macro Signals",
+        xaxis_title="Relative Importance",
+        yaxis_title="",
+        height=410,
+    )
+    fig.update_layout(barmode="group")
+    return fig
+
+
+def make_future_econ_regime_chart(
+    reg_fut: calc.RegimeFuturePerformanceOutput,
+    metric_col: str = "P50 (Median)",
+) -> go.Figure:
+    """Grouped bar chart of projected future performance across the 4 Economic Regimes."""
+    df = reg_fut.econ_future_df
+    short_labels = {
+        "High Growth / Low Inflation (Goldilocks)": "High Growth / Low Infl.<br>(Goldilocks)",
+        "High Growth / High Inflation (Reflation)": "High Growth / High Infl.<br>(Reflation)",
+        "Low Growth / Low Inflation (Slowdown)": "Low Growth / Low Infl.<br>(Slowdown)",
+        "Low Growth / High Inflation (Stagflation)": "Low Growth / High Infl.<br>(Stagflation)",
+    }
+    is_active = metric_col in ("Active Median", "Prob Beat 70/30")
+    ports = [p for p in df["Portfolio"].unique().tolist() if not (is_active and p == calc.REFERENCE_PROXY_COL)]
+
+    fig = go.Figure()
+    for p in ports:
+        sub = df[df["Portfolio"] == p].set_index("Regime").reindex(calc.ECON_REGIME_ORDER)
+        vals = sub[metric_col].values * 100.0
+        short_p = "70/30 Ref (Mo.)" if p == calc.REFERENCE_PROXY_COL else p
+        fig.add_trace(
+            go.Bar(
+                x=[short_labels[r] for r in calc.ECON_REGIME_ORDER],
+                y=vals,
+                name=short_p,
+                marker_color=PORTFOLIO_COLORS.get(p, "#334155"),
+                text=[f"{v:+.1f}%" if "Prob" not in metric_col else f"{v:.0f}%" for v in vals],
+                textposition="outside",
+                hovertemplate=f"<b>{short_p}</b><br>%{{x}}<br>{metric_col}: %{{y:+.2f}}%<extra></extra>",
+            )
+        )
+    if metric_col == "Prob Beat 70/30":
+        fig.add_hline(y=50, line_dash="dash", line_color="#64748b", annotation_text="50% Coin-Flip")
+    else:
+        fig.add_hline(y=0, line_color="#0f172a", line_width=1.0)
+    _apply_clean_layout(
+        fig,
+        title=f"Projected {reg_fut.horizon_years}Y Future Performance by Economic Regime — {metric_col}",
+        xaxis_title="Future Economic Regime Scenario (Growth × Inflation)",
+        yaxis_title=f"{metric_col} (%)",
+        height=410,
+    )
+    fig.update_layout(barmode="group")
+    fig.update_yaxes(ticksuffix="%")
+    return fig
+
+
+def make_future_vol_regime_chart(
+    reg_fut: calc.RegimeFuturePerformanceOutput,
+    metric_col: str = "P50 (Median)",
+) -> go.Figure:
+    """Grouped bar chart of projected future performance in Low Vol vs. High Vol regimes."""
+    df = reg_fut.vol_future_df
+    is_active = metric_col in ("Active Median", "Prob Beat 70/30")
+    ports = [p for p in df["Portfolio"].unique().tolist() if not (is_active and p == calc.REFERENCE_PROXY_COL)]
+
+    fig = go.Figure()
+    for p in ports:
+        sub = df[df["Portfolio"] == p].set_index("Regime").reindex(calc.VOL_REGIME_ORDER)
+        vals = sub[metric_col].values * 100.0
+        short_p = "70/30 Ref (Mo.)" if p == calc.REFERENCE_PROXY_COL else p
+        fig.add_trace(
+            go.Bar(
+                x=calc.VOL_REGIME_ORDER,
+                y=vals,
+                name=short_p,
+                marker_color=PORTFOLIO_COLORS.get(p, "#334155"),
+                text=[f"{v:+.1f}%" if "Prob" not in metric_col else f"{v:.0f}%" for v in vals],
+                textposition="outside",
+                hovertemplate=f"<b>{short_p}</b><br>%{{x}}<br>{metric_col}: %{{y:+.2f}}%<extra></extra>",
+            )
+        )
+    if metric_col == "Prob Beat 70/30":
+        fig.add_hline(y=50, line_dash="dash", line_color="#64748b", annotation_text="50% Coin-Flip")
+    else:
+        fig.add_hline(y=0, line_color="#0f172a", line_width=1.0)
+    _apply_clean_layout(
+        fig,
+        title=f"Projected {reg_fut.horizon_years}Y Future Performance by Volatility Regime — {metric_col}",
+        xaxis_title="Future Volatility Regime Scenario (Monthly 6M Realized Vol Split)",
+        yaxis_title=f"{metric_col} (%)",
+        height=410,
+    )
+    fig.update_layout(barmode="group")
+    fig.update_yaxes(ticksuffix="%")
+    return fig
+
+
 # ---------------------------------------------------------------------------
 # Formatting Helpers
 # ---------------------------------------------------------------------------
@@ -1507,6 +1726,113 @@ def main() -> None:
                 use_container_width=True,
                 hide_index=True,
             )
+
+        # -------------------------------------------------------------------
+        # Section 3B: Tree-Based Explainable Regression for Bucketed Returns
+        # -------------------------------------------------------------------
+        st.divider()
+        st.subheader("🌳 Tree-Based Explainable Regression — Forward Bucketed Returns (FX, Momentum & Macro)")
+        tr_c1, tr_c2 = st.columns([1.0, 1.4])
+        with tr_c1:
+            fwd_months = st.radio(
+                "Prediction Horizon (Forward Return Buckets 1–5)",
+                options=[3, 6],
+                format_func=lambda m: f"Next {m} Months ({'Quarterly' if m == 3 else 'Semi-Annual'})",
+                horizontal=True,
+            )
+        with tr_c2:
+            focus_port_tree = st.selectbox(
+                "Select Portfolio for Local Tree Waterfall & Feature Importance",
+                options=mo_ds.all_portfolios,
+                index=1,
+            )
+
+        tree_out = calc.run_tree_explainable_bucket_regression(
+            mo_ds.monthly_df, mo_ds.all_portfolios, forward_months=fwd_months
+        )
+
+        tw1, tw2 = st.columns([1.0, 1.35])
+        with tw1:
+            st.plotly_chart(make_tree_bucket_prediction_chart(tree_out), use_container_width=True)
+        with tw2:
+            st.plotly_chart(make_tree_local_waterfall_chart(tree_out, focus_port_tree), use_container_width=True)
+
+        tg1, tg2 = st.columns([1.15, 1.15])
+        with tg1:
+            st.plotly_chart(make_tree_global_importance_chart(tree_out, focus_port_tree), use_container_width=True)
+        with tg2:
+            st.write(f"**Explainable Tree Regression Summary (as of {tree_out.latest_date.strftime('%b %Y')})**")
+            ret_col = f"Implied {fwd_months}M Return"
+            ts_disp = tree_out.summary_df.copy()
+            ts_disp["Base Bucket"] = ts_disp["Base Bucket"].map("{:.2f}".format)
+            ts_disp["Predicted Bucket (1–5)"] = ts_disp["Predicted Bucket (1–5)"].map("{:.2f}".format)
+            ts_disp[ret_col] = ts_disp[ret_col].map("{:+.2%}".format)
+            ts_disp["OOS MAE (Buckets)"] = ts_disp["OOS MAE (Buckets)"].map("{:.2f}".format)
+            ts_disp["Within-1-Bucket Acc"] = ts_disp["Within-1-Bucket Acc"].map("{:.1%}".format)
+            st.dataframe(ts_disp, use_container_width=True)
+
+        # -------------------------------------------------------------------
+        # Section 3C: Future Performance Conditional on 4 Economic & Vol Regimes
+        # -------------------------------------------------------------------
+        st.divider()
+        st.subheader("🧭 Regime-Conditioned Future Performance (4 Economic Regimes & High/Low Volatility)")
+
+        rf_c1, rf_c2, rf_c3 = st.columns(3)
+        with rf_c1:
+            reg_horizon = st.selectbox("Future Regime Forecast Horizon", options=[1, 3, 5], index=0, format_func=lambda y: f"{y}-Year ({y * 12} Months)")
+        with rf_c2:
+            reg_funding = st.slider("Assumed CAD Funding Rate (%) — Regime Sim", 0.0, 6.0, 3.03, 0.10) / 100.0
+        with rf_c3:
+            reg_metric = st.selectbox(
+                "Regime Chart Metric",
+                options=["P50 (Median)", "Active Median", "Prob Beat 70/30", "P5 MaxDD (Stress)"],
+                index=0,
+            )
+
+        reg_fut = calc.compute_regime_conditioned_future_performance(
+            mo_ds.monthly_df,
+            mo_ds.weights_df,
+            horizon_years=reg_horizon,
+            funding_rate=reg_funding,
+            n_sims=4000,
+        )
+        st.caption(
+            f"Current Detected Monthly Regimes ({reg_fut.latest_date.strftime('%b %Y')}): "
+            f"**{reg_fut.latest_econ_regime}** | **{reg_fut.latest_vol_regime}** "
+            f"(6M Vol = {reg_fut.latest_vol_value:.2%} vs. Median {reg_fut.vol_median:.2%})"
+        )
+
+        fe1, fe2 = st.columns(2)
+        with fe1:
+            st.plotly_chart(make_future_econ_regime_chart(reg_fut, metric_col=reg_metric), use_container_width=True)
+        with fe2:
+            alt_metric = "Active Median" if reg_metric == "P50 (Median)" else "P50 (Median)"
+            st.plotly_chart(make_future_econ_regime_chart(reg_fut, metric_col=alt_metric), use_container_width=True)
+
+        fv1, fv2 = st.columns(2)
+        with fv1:
+            st.plotly_chart(make_future_vol_regime_chart(reg_fut, metric_col=reg_metric), use_container_width=True)
+        with fv2:
+            st.plotly_chart(make_future_vol_regime_chart(reg_fut, metric_col="P5 MaxDD (Stress)" if reg_metric != "P5 MaxDD (Stress)" else "Active Median"), use_container_width=True)
+
+        with st.expander("View Full Regime-Conditioned Forward Projection Tables (4 Economic + High/Low Vol)"):
+            ft1, ft2 = st.columns(2)
+            with ft1:
+                st.write(f"**4 Economic Regimes ({reg_horizon}Y Projection, Funding={reg_funding:.2%})**")
+                ef = reg_fut.econ_future_df.copy()
+                for c in ["P5 (Bear)", "P50 (Median)", "P95 (Bull)", "Active Median", "P5 MaxDD (Stress)"]:
+                    ef[c] = ef[c].map("{:+.2%}".format)
+                ef["Prob Beat 70/30"] = ef["Prob Beat 70/30"].map(lambda x: "—" if pd.isna(x) else f"{x:.1%}")
+                st.dataframe(ef, use_container_width=True, hide_index=True)
+            with ft2:
+                st.write(f"**Volatility Regimes ({reg_horizon}Y Projection, Funding={reg_funding:.2%})**")
+                vf = reg_fut.vol_future_df.copy()
+                for c in ["P5 (Bear)", "P50 (Median)", "P95 (Bull)", "Active Median", "P5 MaxDD (Stress)"]:
+                    vf[c] = vf[c].map("{:+.2%}".format)
+                vf["Prob Beat 70/30"] = vf["Prob Beat 70/30"].map(lambda x: "—" if pd.isna(x) else f"{x:.1%}")
+                st.dataframe(vf, use_container_width=True, hide_index=True)
+
+        st.divider()
 
         with st.expander("GMM Regime Centroids, Markov Transition Matrix & Monthly PCA Loadings"):
             ex1, ex2, ex3 = st.columns(3)

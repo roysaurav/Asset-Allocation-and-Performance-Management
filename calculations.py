@@ -22,7 +22,9 @@ from typing import Any, BinaryIO, Dict, List, Optional, Tuple, Union
 import numpy as np
 import pandas as pd
 from sklearn.decomposition import PCA
-from sklearn.ensemble import IsolationForest, RandomForestRegressor
+from sklearn.ensemble import GradientBoostingRegressor, IsolationForest, RandomForestRegressor
+from sklearn.inspection import permutation_importance
+from sklearn.metrics import mean_absolute_error
 from sklearn.mixture import GaussianMixture
 from sklearn.preprocessing import StandardScaler
 
@@ -517,13 +519,30 @@ def load_monthly_portfolio_data(
     # Monthly 70/30 Reference Proxy = 70% Global Equity (ACWI) + 30% Gov Bond (XGB.TO)
     mo[REFERENCE_PROXY_COL] = 0.70 * mo["Public Equities"] + 0.30 * mo["Government Bond"]
 
-    # Rolling macro & cross-asset signals for ML (Page 3)
+    # Merge USD/CAD FX monthly returns for FX factors
+    fx_df = pd.read_excel(etf_returns_source, sheet_name="Monthly_FX_USDCAD")
+    fx_df["Date"] = pd.to_datetime(fx_df["Date"])
+    mo = mo.merge(fx_df[["Date", "USDCAD_Rate", "USDCAD_Monthly_Return"]], on="Date", how="left")
+
+    # Rolling FX, Momentum, Macro & Regime features (Pages 2 & 3)
+    mo["FX_Mom_3M"] = (1.0 + mo["USDCAD_Monthly_Return"]).rolling(3).apply(np.prod, raw=True) - 1.0
+    mo["FX_Mom_12M"] = (1.0 + mo["USDCAD_Monthly_Return"]).rolling(12).apply(np.prod, raw=True) - 1.0
+    mo["FX_Vol_6M"] = mo["USDCAD_Monthly_Return"].rolling(6).std() * np.sqrt(12.0)
+    mo["Eq_Mom_3M"] = (1.0 + mo["Public Equities"]).rolling(3).apply(np.prod, raw=True) - 1.0
     mo["Eq_Mom_12M"] = (1.0 + mo["Public Equities"]).rolling(12).apply(np.prod, raw=True) - 1.0
     mo["Bond_Mom_12M"] = (1.0 + mo["Government Bond"]).rolling(12).apply(np.prod, raw=True) - 1.0
     mo["Comm_Mom_12M"] = (1.0 + mo["Commodity"]).rolling(12).apply(np.prod, raw=True) - 1.0
+    mo["Alt_Mom_12M"] = (1.0 + mo["Alternatives"]).rolling(12).apply(np.prod, raw=True) - 1.0
+    mo["RE_Mom_12M"] = (1.0 + mo["Real Estate"]).rolling(12).apply(np.prod, raw=True) - 1.0
     mo["Eq_Vol_6M"] = mo["Public Equities"].rolling(6).std() * np.sqrt(12.0)
     mo["Eq_Bond_Corr_12M"] = mo["Public Equities"].rolling(12).corr(mo["Government Bond"])
     mo["Funding_Rate"] = mo["Funding_Ann"]
+    mo["Cross_Asset_Disp"] = mo[INVESTABLE_ASSETS].std(axis=1)
+
+    # Monthly regime indicators (6M Growth, 6M Inflation, 6M 70/30 Realized Vol)
+    mo["Growth_6M"] = (1.0 + mo["Public Equities"]).rolling(6).apply(np.prod, raw=True) - 1.0
+    mo["Infl_6M"] = (1.0 + mo["Commodity"]).rolling(6).apply(np.prod, raw=True) - 1.0
+    mo["Vol7030_6M"] = mo[REFERENCE_PROXY_COL].rolling(6).std() * np.sqrt(12.0)
 
     for mix in mix_names:
         r12_m = (1.0 + mo[mix]).rolling(12).apply(np.prod, raw=True) - 1.0
@@ -1161,6 +1180,305 @@ def compute_fx_contribution(
     return Page1FXOutput(
         yearly_fx_df=pd.DataFrame(yearly_data),
         summary_df=pd.DataFrame(summary_rows).set_index("Portfolio"),
+    )
+
+
+
+
+# ---------------------------------------------------------------------------
+# 4B. PAGE 3 ENGINE (MONTHLY DATA): Tree-Based Explainable Bucket Regression
+# ---------------------------------------------------------------------------
+TREE_FEATURE_LABELS: Dict[str, str] = {
+    "FX_Mom_3M": "FX: USD/CAD 3M Mom",
+    "FX_Mom_12M": "FX: USD/CAD 12M Mom",
+    "FX_Vol_6M": "FX: USD/CAD 6M Vol",
+    "Eq_Mom_3M": "Mom: Equities 3M",
+    "Eq_Mom_12M": "Mom: Equities 12M",
+    "Bond_Mom_12M": "Mom: Gov Bonds 12M",
+    "Comm_Mom_12M": "Mom: Commodity 12M",
+    "Alt_Mom_12M": "Mom: Alternatives 12M",
+    "RE_Mom_12M": "Mom: Real Estate 12M",
+    "Eq_Vol_6M": "Risk: Equity 6M Vol",
+    "Eq_Bond_Corr_12M": "Macro: Stock–Bond Corr",
+    "Funding_Rate": "Macro: CAD Funding Rate",
+    "Cross_Asset_Disp": "Risk: Cross-Asset Disp",
+}
+
+BUCKET_LABELS: Dict[int, str] = {
+    1: "B1: Strong Bear",
+    2: "B2: Mild Bear",
+    3: "B3: Neutral / Flat",
+    4: "B4: Mild Bull",
+    5: "B5: Strong Bull",
+}
+
+
+@dataclass
+class TreeBucketRegressionOutput:
+    """Container for tree-based explainable forward bucketed-return regression."""
+
+    summary_df: pd.DataFrame
+    local_contribs_df: pd.DataFrame
+    global_importance_df: pd.DataFrame
+    oos_tracking_df: pd.DataFrame
+    latest_date: pd.Timestamp
+    forward_months: int
+
+
+def _gbr_exact_tree_contributions(
+    model: GradientBoostingRegressor,
+    x_row: np.ndarray,
+) -> Tuple[float, np.ndarray, float]:
+    """Exact Saabas/TreeInterpreter additive path decomposition for GradientBoostingRegressor.
+
+    Guarantees `base_val + contributions.sum() == model.predict(x_row)` to machine precision.
+    """
+    base_val = float(model.init_.predict(x_row.reshape(1, -1)).ravel()[0])
+    contribs = np.zeros(len(x_row), dtype=float)
+    lr = float(model.learning_rate)
+
+    for est_arr in model.estimators_:
+        tree = est_arr[0].tree_
+        base_val += lr * float(tree.value[0].ravel()[0])
+        node = 0
+        while tree.children_left[node] != tree.children_right[node]:
+            feat_idx = int(tree.feature[node])
+            thresh = float(tree.threshold[node])
+            next_node = (
+                int(tree.children_left[node])
+                if x_row[feat_idx] <= thresh
+                else int(tree.children_right[node])
+            )
+            delta = float(tree.value[next_node].ravel()[0] - tree.value[node].ravel()[0])
+            contribs[feat_idx] += lr * delta
+            node = next_node
+
+    pred = base_val + float(contribs.sum())
+    return base_val, contribs, pred
+
+
+def run_tree_explainable_bucket_regression(
+    monthly_df: pd.DataFrame,
+    portfolios: List[str],
+    forward_months: int = 3,
+    random_state: int = 42,
+) -> TreeBucketRegressionOutput:
+    """Train explainable Gradient Boosting Trees to predict forward return buckets (1–5).
+
+    Uses FX (USD/CAD 3M/12M momentum & 6M vol), Cross-Asset Momentum, Volatility,
+    Stock–Bond Correlation, CAD Funding Rate, and Cross-Asset Dispersion.
+    Evaluates out-of-sample on a purged chronological 75%/25% split and extracts exact
+    local tree-path feature contributions for the latest month.
+    """
+    feat_cols = list(TREE_FEATURE_LABELS.keys())
+    latest_valid_feats = monthly_df[["Date"] + feat_cols].dropna().iloc[-1]
+    latest_date = pd.Timestamp(latest_valid_feats["Date"])
+    latest_x = latest_valid_feats[feat_cols].values.astype(float)
+
+    summary_rows: List[Dict[str, Any]] = []
+    local_rows: List[Dict[str, Any]] = []
+    global_rows: List[Dict[str, Any]] = []
+    oos_rows: List[Dict[str, Any]] = []
+
+    for p in portfolios:
+        fwd_ret = (1.0 + monthly_df[p]).rolling(forward_months).apply(np.prod, raw=True).shift(-forward_months) - 1.0
+        df_p = monthly_df[["Date"] + feat_cols].copy()
+        df_p["Fwd_Ret"] = fwd_ret
+        valid = df_p.dropna().reset_index(drop=True)
+
+        # Purged chronological 75% / 25% out-of-sample split
+        split_idx = int(len(valid) * 0.75)
+        train_df = valid.iloc[: split_idx - forward_months].copy()
+        test_df = valid.iloc[split_idx:].copy()
+
+        q_train = np.quantile(train_df["Fwd_Ret"].values, [0.2, 0.4, 0.6, 0.8])
+        y_train = np.digitize(train_df["Fwd_Ret"].values, q_train) + 1
+        y_test = np.digitize(test_df["Fwd_Ret"].values, q_train) + 1
+
+        gbr_oos = GradientBoostingRegressor(
+            n_estimators=100, learning_rate=0.04, max_depth=2, subsample=0.8, random_state=random_state
+        )
+        gbr_oos.fit(train_df[feat_cols].values, y_train)
+        preds_oos = np.clip(gbr_oos.predict(test_df[feat_cols].values), 1.0, 5.0)
+
+        mae_oos = float(mean_absolute_error(y_test, preds_oos))
+        within1_oos = float(np.mean(np.abs(y_test - np.round(preds_oos)) <= 1))
+
+        # OOS Permutation Importance
+        perm = permutation_importance(
+            gbr_oos, test_df[feat_cols].values, y_test, n_repeats=10, random_state=random_state
+        )
+
+        for dt_v, act_b, prd_b in zip(test_df["Date"], y_test, preds_oos):
+            oos_rows.append(
+                {
+                    "Portfolio": p,
+                    "Date": pd.Timestamp(dt_v),
+                    "Actual Bucket": int(act_b),
+                    "Predicted Bucket": float(prd_b),
+                }
+            )
+
+        # Full model trained up to latest labeled month for live Sep 2026 forecast
+        q_full = np.quantile(valid["Fwd_Ret"].values, [0.2, 0.4, 0.6, 0.8])
+        y_full = np.digitize(valid["Fwd_Ret"].values, q_full) + 1
+        gbr_full = GradientBoostingRegressor(
+            n_estimators=100, learning_rate=0.04, max_depth=2, subsample=0.8, random_state=random_state
+        )
+        gbr_full.fit(valid[feat_cols].values, y_full)
+
+        base_v, contribs, exact_pred = _gbr_exact_tree_contributions(gbr_full, latest_x)
+        pred_clipped = float(np.clip(exact_pred, 1.0, 5.0))
+        bucket_int = int(np.clip(round(pred_clipped), 1, 5))
+
+        bucket_means = [float(valid.loc[y_full == b, "Fwd_Ret"].mean()) for b in range(1, 6)]
+        implied_ret = float(np.interp(pred_clipped, [1, 2, 3, 4, 5], bucket_means))
+
+        summary_rows.append(
+            {
+                "Portfolio": p,
+                "Base Bucket": base_v,
+                "Predicted Bucket (1–5)": pred_clipped,
+                "Bucket Label": BUCKET_LABELS[bucket_int],
+                f"Implied {forward_months}M Return": implied_ret,
+                "OOS MAE (Buckets)": mae_oos,
+                "Within-1-Bucket Acc": within1_oos,
+            }
+        )
+
+        for idx_f, col in enumerate(feat_cols):
+            lbl = TREE_FEATURE_LABELS[col]
+            group = lbl.split(":")[0]
+            local_rows.append(
+                {
+                    "Portfolio": p,
+                    "Feature": lbl,
+                    "Factor Group": group,
+                    "Latest Value": float(latest_x[idx_f]),
+                    "Contribution (Buckets)": float(contribs[idx_f]),
+                }
+            )
+            global_rows.append(
+                {
+                    "Portfolio": p,
+                    "Feature": lbl,
+                    "Factor Group": group,
+                    "Tree Split Importance": float(gbr_full.feature_importances_[idx_f]),
+                    "OOS Perm Importance": float(max(0.0, perm.importances_mean[idx_f])),
+                }
+            )
+
+    return TreeBucketRegressionOutput(
+        summary_df=pd.DataFrame(summary_rows).set_index("Portfolio"),
+        local_contribs_df=pd.DataFrame(local_rows),
+        global_importance_df=pd.DataFrame(global_rows),
+        oos_tracking_df=pd.DataFrame(oos_rows),
+        latest_date=latest_date,
+        forward_months=forward_months,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 4C. PAGE 3 ENGINE (MONTHLY DATA): Regime-Conditioned Future Performance
+# ---------------------------------------------------------------------------
+@dataclass
+class RegimeFuturePerformanceOutput:
+    """Container for future portfolio performance conditioned on 4 Econ & 2 Vol Regimes."""
+
+    econ_future_df: pd.DataFrame
+    vol_future_df: pd.DataFrame
+    latest_econ_regime: str
+    latest_vol_regime: str
+    latest_vol_value: float
+    growth_median: float
+    inflation_median: float
+    vol_median: float
+    horizon_years: int
+    funding_rate: float
+    latest_date: pd.Timestamp
+
+
+def compute_regime_conditioned_future_performance(
+    monthly_df: pd.DataFrame,
+    weights_df: pd.DataFrame,
+    horizon_years: int = 1,
+    funding_rate: float = 0.0303,
+    n_sims: int = 4000,
+    method: str = "student_t",
+    seed: int = 42,
+) -> RegimeFuturePerformanceOutput:
+    """Simulate future performance conditional on each of the 4 Economic Regimes & High/Low Vol.
+
+    Classifies monthly observations using rolling 6M Growth (ACWI), 6M Inflation (DBC),
+    and 6M realized 70/30 volatility vs. sample medians, then runs correlated monthly
+    simulations calibrated strictly to each regime's return distribution.
+    """
+    reg_df = monthly_df.dropna(subset=["Growth_6M", "Infl_6M", "Vol7030_6M"]).copy().reset_index(drop=True)
+    g_med = float(reg_df["Growth_6M"].median())
+    i_med = float(reg_df["Infl_6M"].median())
+    v_med = float(reg_df["Vol7030_6M"].median())
+
+    def _econ4(r: pd.Series) -> str:
+        hg = r["Growth_6M"] >= g_med
+        hi = r["Infl_6M"] >= i_med
+        if hg and not hi:
+            return "High Growth / Low Inflation (Goldilocks)"
+        if hg and hi:
+            return "High Growth / High Inflation (Reflation)"
+        if not hg and not hi:
+            return "Low Growth / Low Inflation (Slowdown)"
+        return "Low Growth / High Inflation (Stagflation)"
+
+    reg_df["Econ_Regime"] = reg_df.apply(_econ4, axis=1)
+    reg_df["Vol_Regime"] = np.where(reg_df["Vol7030_6M"] >= v_med, "High Volatility", "Low Volatility")
+
+    def _run_group(group_col: str, order: List[str]) -> pd.DataFrame:
+        rows: List[Dict[str, Any]] = []
+        for idx_r, r_lbl in enumerate(order):
+            sub = reg_df[reg_df[group_col] == r_lbl]
+            if len(sub) < 6:
+                continue
+            sim = run_monthly_forward_simulation(
+                sub,
+                weights_df,
+                horizon_years=horizon_years,
+                n_sims=n_sims,
+                method=method,
+                funding_rate=funding_rate,
+                seed=seed + idx_r,
+            )
+            for p, srow in sim.summary_df.iterrows():
+                rows.append(
+                    {
+                        "Regime": r_lbl,
+                        "Sample Months": len(sub),
+                        "Portfolio": p,
+                        "P5 (Bear)": float(srow["P5 (Bear)"]),
+                        "P50 (Median)": float(srow["P50 (Median)"]),
+                        "P95 (Bull)": float(srow["P95 (Bull)"]),
+                        "Active Median": float(srow["Active Median"]),
+                        "Prob Beat 70/30": float(srow["Prob Beat 70/30"]) if pd.notna(srow["Prob Beat 70/30"]) else np.nan,
+                        "P5 MaxDD (Stress)": float(srow["P5 MaxDD (Stress)"]),
+                    }
+                )
+        return pd.DataFrame(rows)
+
+    econ_future = _run_group("Econ_Regime", ECON_REGIME_ORDER)
+    vol_future = _run_group("Vol_Regime", VOL_REGIME_ORDER)
+
+    latest = reg_df.iloc[-1]
+    return RegimeFuturePerformanceOutput(
+        econ_future_df=econ_future,
+        vol_future_df=vol_future,
+        latest_econ_regime=str(latest["Econ_Regime"]),
+        latest_vol_regime=str(latest["Vol_Regime"]),
+        latest_vol_value=float(latest["Vol7030_6M"]),
+        growth_median=g_med,
+        inflation_median=i_med,
+        vol_median=v_med,
+        horizon_years=horizon_years,
+        funding_rate=funding_rate,
+        latest_date=pd.Timestamp(latest["Date"]),
     )
 
 
