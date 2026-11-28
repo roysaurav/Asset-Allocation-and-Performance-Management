@@ -1,16 +1,18 @@
-"""Hybrid Yearly/Monthly Portfolio Analytics, Forward Simulator & ML Signal Engine (CAD).
+"""Portfolio Analytics Engine: Page 1 (Yearly CAD) & Page 2 (Monthly Decision Tree Return-Bucket Forecast).
 
-Reads `Case Study.xlsx` and `etf_monthly_and_yearly_total_returns.xlsx` to power
-a strictly 3-page Streamlit dashboard:
+Reads `Case Study.xlsx` and `etf_monthly_and_yearly_total_returns.xlsx` to power:
 
-- Page 1 (YEARLY DATA): Historical Performance, Risk & Mix Profiles vs. 70/30 Reference
-  using `Yearly_Returns_CAD` and `Reference Index and Funding`.
-- Page 2 (MONTHLY DATA): Future Potential Gain/Loss Range Simulator using
-  `Monthly_Returns_CAD` (monthly-step Fat-Tailed Student-t Monte Carlo, 3-Month Block
-  Bootstrap, and Gaussian Monte Carlo — including intra-horizon monthly Max Drawdown).
-- Page 3 (MONTHLY DATA): Machine Learning Pattern & Signal Detection (`scikit-learn`)
-  using `Monthly_Returns_CAD` (GMM Macro Regimes, Isolation Forest Tail Anomalies,
-  Random Forest Active-Return Drivers, and PCA Latent Risk Factors).
+Page 1 — Historical Performance, Risk, Attribution, FX & Regimes (Yearly CAD):
+- Historical Performance, Risk & Benchmark Efficiency Metrics
+- Return & Euler Risk Contribution Attribution
+- Unhedged USD/CAD FX Return Contribution (Local vs. CAD)
+- 4-Quadrant Economic Regimes (Growth × Inflation) & High/Low Volatility Regimes
+
+Page 2 — Multi-Horizon Decision Tree Return-Bucket Forecast (1M, 3M, 6M):
+- Point-in-time FX, Momentum, Volatility, Drawdown & Macro/Cross-Asset factor engineering
+- Discrete 5-bucket forward return classification: (-6%, -3%, 0%, +3%, +6%)
+- Custom Lookback Start & End Date windowing with strict anti-leakage target settling & purged chronological train/test splits
+- Live forward 1M / 3M / 6M bucket forecasts, class probabilities, decision paths, feature importances & tree structure
 """
 
 from __future__ import annotations
@@ -21,12 +23,8 @@ from typing import Any, BinaryIO, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
-from sklearn.decomposition import PCA
-from sklearn.ensemble import GradientBoostingRegressor, IsolationForest, RandomForestRegressor
-from sklearn.inspection import permutation_importance
-from sklearn.metrics import mean_absolute_error
-from sklearn.mixture import GaussianMixture
-from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import accuracy_score, balanced_accuracy_score, confusion_matrix
+from sklearn.tree import DecisionTreeClassifier, export_text
 
 
 ASSET_TO_ETF_MAP: Dict[str, str] = {
@@ -34,6 +32,14 @@ ASSET_TO_ETF_MAP: Dict[str, str] = {
     "Public Equities": "ACWI",
     "Commodity": "DBC",
     "Alternatives": "ALT_EW_CAD",
+    "Real Estate": "RWO",
+}
+
+ASSET_TO_ETF_LOCAL_MAP: Dict[str, str] = {
+    "Government Bond": "XGB.TO",
+    "Public Equities": "ACWI",
+    "Commodity": "DBC",
+    "Alternatives": "ALT_EW_Local",
     "Real Estate": "RWO",
 }
 
@@ -47,22 +53,119 @@ ASSET_DISPLAY_ORDER: List[str] = [
 ]
 
 INVESTABLE_ASSETS: List[str] = list(ASSET_TO_ETF_MAP.keys())
+USD_ASSETS: List[str] = ["Public Equities", "Commodity", "Alternatives", "Real Estate"]
 REFERENCE_COL: str = "70/30 Reference"
 REFERENCE_PROXY_COL: str = "70/30 Reference (Monthly Proxy)"
 FUNDING_COL: str = "Cash and Funding"
 RF_COL: str = "Risk-Free Proxy"
 FUNDING_SPREAD_BPS: float = 0.0030  # Funding rate quoted at +30 bps over cash/Rf
 
-REGIME_ORDER: List[str] = [
-    "Low-Rate / Bond-Diversified",
-    "Reflationary / Low-Vol Boom",
-    "Higher-Rate / Positive Corr",
+ECON_REGIME_ORDER: List[str] = [
+    "High Growth / Low Inflation (Goldilocks)",
+    "High Growth / High Inflation (Reflation)",
+    "Low Growth / Low Inflation (Slowdown)",
+    "Low Growth / High Inflation (Stagflation)",
 ]
 
+VOL_REGIME_ORDER: List[str] = [
+    "Low Volatility",
+    "High Volatility",
+]
 
+# ---------------------------------------------------------------------------
+# Page 2 Constants — Return Buckets, Horizons & Factor Definitions
+# ---------------------------------------------------------------------------
+RETURN_BUCKETS: List[int] = [-6, -3, 0, 3, 6]
+
+BUCKET_SHORT_LABELS: Dict[int, str] = {
+    -6: "-6%",
+    -3: "-3%",
+    0: "0%",
+    3: "+3%",
+    6: "+6%",
+}
+
+BUCKET_RANGE_LABELS: Dict[int, str] = {
+    -6: "-6% (< -4.5%)",
+    -3: "-3% (-4.5% to -1.5%)",
+    0: "0% (-1.5% to +1.5%)",
+    3: "+3% (+1.5% to +4.5%)",
+    6: "+6% (≥ +4.5%)",
+}
+
+PREDICTION_HORIZONS: List[int] = [1, 3, 6]
+
+FACTOR_GROUPS: Dict[str, List[str]] = {
+    "FX Factors": [
+        "FX_1M_Ret",
+        "FX_3M_Mom",
+        "FX_6M_Mom",
+        "FX_Vol_6M",
+        "FX_ZScore_12M",
+        "Target_FX_Impact_3M",
+    ],
+    "Momentum Factors": [
+        "Target_Mom_1M",
+        "Target_Mom_3M",
+        "Target_Mom_6M",
+        "Target_Mom_12M",
+        "Target_Mom_12_1",
+        "Equity_Mom_3M",
+        "Equity_Mom_6M",
+        "Bond_Mom_3M",
+        "Commodity_Mom_3M",
+    ],
+    "Volatility, Drawdown & Macro": [
+        "Target_Vol_3M",
+        "Target_Vol_6M",
+        "Mkt_Vol_6M",
+        "Target_Drawdown_12M",
+        "Eq_Bond_Spread_3M",
+        "Comm_Bond_Spread_3M",
+        "Eq_Bond_Corr_6M",
+        "Funding_Rate_Level",
+    ],
+}
+
+FEATURE_TO_GROUP: Dict[str, str] = {
+    feat: grp for grp, feats in FACTOR_GROUPS.items() for feat in feats
+}
+
+FEATURE_DISPLAY_NAMES: Dict[str, str] = {
+    "FX_1M_Ret": "USD/CAD 1M Return",
+    "FX_3M_Mom": "USD/CAD 3M Momentum",
+    "FX_6M_Mom": "USD/CAD 6M Momentum",
+    "FX_Vol_6M": "USD/CAD 6M Volatility",
+    "FX_ZScore_12M": "USD/CAD 12M Rate Z-Score",
+    "Target_FX_Impact_3M": "Target 3M FX Impact (CAD − Local)",
+    "Target_Mom_1M": "Target 1M Return",
+    "Target_Mom_3M": "Target 3M Momentum",
+    "Target_Mom_6M": "Target 6M Momentum",
+    "Target_Mom_12M": "Target 12M Momentum",
+    "Target_Mom_12_1": "Target 12–1M Momentum",
+    "Equity_Mom_3M": "Equity (ACWI) 3M Momentum",
+    "Equity_Mom_6M": "Equity (ACWI) 6M Momentum",
+    "Bond_Mom_3M": "Gov Bond (XGB) 3M Momentum",
+    "Commodity_Mom_3M": "Commodity (DBC) 3M Momentum",
+    "Target_Vol_3M": "Target 3M Realized Vol",
+    "Target_Vol_6M": "Target 6M Realized Vol",
+    "Mkt_Vol_6M": "Market (70/30) 6M Realized Vol",
+    "Target_Drawdown_12M": "Target 12M Drawdown",
+    "Eq_Bond_Spread_3M": "3M Equity − Bond Spread",
+    "Comm_Bond_Spread_3M": "3M Commodity − Bond Spread",
+    "Eq_Bond_Corr_6M": "6M Equity–Bond Correlation",
+    "Funding_Rate_Level": "CAD Funding Rate Level",
+}
+
+NON_PCT_FEATURES: set[str] = {"FX_ZScore_12M", "Eq_Bond_Corr_6M"}
+
+
+# ---------------------------------------------------------------------------
+# Data Containers (Page 1 & Page 2)
+# ---------------------------------------------------------------------------
 @dataclass
 class PortfolioDataset:
-    """Container holding parsed yearly inputs and computed yearly portfolio returns (Page 1)."""
+    """Yearly inputs and computed yearly portfolio returns."""
 
     weights_df: pd.DataFrame
     yearly_df: pd.DataFrame
@@ -74,80 +177,95 @@ class PortfolioDataset:
 
 
 @dataclass
-class MonthlyPortfolioDataset:
-    """Container holding monthly CAD ETF returns, mix returns & rolling macro features (Pages 2 & 3)."""
+class FXContributionOutput:
+    """Yearly FX return contribution analysis (CAD vs. Local)."""
 
-    weights_df: pd.DataFrame
-    monthly_df: pd.DataFrame
-    mix_names: List[str]
-    all_portfolios: List[str]
-    include_ytd: bool
-    n_months: int
-
-
-@dataclass
-class MonthlySimulationOutput:
-    """Container for monthly-step forward gain/loss simulation outputs (Page 2)."""
-
+    yearly_fx_df: pd.DataFrame
     summary_df: pd.DataFrame
-    terminal_returns: Dict[str, np.ndarray]
-    terminal_active: Dict[str, np.ndarray]
-    max_drawdowns: Dict[str, np.ndarray]
-    fan_df: pd.DataFrame
-    horizon_years: int
+
+
+@dataclass
+class RegimeAnalysisOutput:
+    """Yearly 4-Quadrant Economic Regimes and High/Low Volatility Regimes."""
+
+    yearly_classified_df: pd.DataFrame
+    econ_summary_df: pd.DataFrame
+    vol_summary_df: pd.DataFrame
+    growth_median: float
+    inflation_median: float
+    vol_median: float
+
+
+@dataclass
+class MonthlyFactorDataset:
+    """Aligned monthly CAD/Local returns, FX rates, funding rates, and portfolio mixes."""
+
+    monthly_df: pd.DataFrame
+    weights_df: pd.DataFrame
+    mix_names: List[str]
+    target_options: List[str]
+    min_date: pd.Timestamp
+    max_date: pd.Timestamp
+
+
+@dataclass
+class DecisionTreeHorizonResult:
+    """Complete Decision Tree training, out-of-sample evaluation, and live forecast for one horizon."""
+
     horizon_months: int
-    n_sims: int
-    method: str
-    funding_rate: float
-    calibration_months: int
-
-
-@dataclass
-class MLRegimeOutput:
-    """Container for monthly GMM macro regime clustering outputs (Page 3)."""
-
-    timeline_df: pd.DataFrame
-    conditional_perf_df: pd.DataFrame
-    centroids_df: pd.DataFrame
-    transition_matrix: pd.DataFrame
-    latest_regime: str
+    target_name: str
+    lookback_start: pd.Timestamp
+    lookback_end: pd.Timestamp
+    effective_start: pd.Timestamp
+    effective_end: pd.Timestamp
+    feature_names: List[str]
+    eval_model: DecisionTreeClassifier
+    full_model: DecisionTreeClassifier
+    train_start: pd.Timestamp
+    train_end: pd.Timestamp
+    test_start: pd.Timestamp
+    test_end: pd.Timestamp
+    n_train: int
+    n_test: int
+    n_purged: int
+    train_accuracy: float
+    test_accuracy: float
+    test_balanced_accuracy: float
+    test_within_one_bucket_acc: float
+    test_directional_acc: float
+    test_mae_pct: float
+    predictions_df: pd.DataFrame
+    confusion_df: pd.DataFrame
+    feature_importance_df: pd.DataFrame
+    group_importance_df: pd.DataFrame
+    latest_asof_date: pd.Timestamp
+    latest_pred_bucket: int
+    latest_expected_return_pct: float
     latest_confidence: float
-    latest_date: pd.Timestamp
+    latest_class_probs: Dict[int, float]
+    latest_feature_values: Dict[str, float]
+    latest_decision_path: List[str]
+    latest_active_node_ids: List[int]
+    post_lookback_actual_return: Optional[float]
+    post_lookback_actual_bucket: Optional[int]
+    tree_rules_text: str
+    tree_nodes_df: pd.DataFrame
 
 
 @dataclass
-class MLAnomalyOutput:
-    """Container for monthly Isolation Forest anomaly detection outputs (Page 3)."""
+class DecisionTreeSuiteResult:
+    """Multi-horizon (1M, 3M, 6M) Decision Tree return-bucket forecast suite."""
 
-    timeline_df: pd.DataFrame
-    top_anomalies_df: pd.DataFrame
-    n_flagged: int
-    latest_date: pd.Timestamp
-    latest_score: float
-    latest_flagged: bool
-
-
-@dataclass
-class MLDriverOutput:
-    """Container for monthly Random Forest active-return drivers and live macro signals (Page 3)."""
-
-    importance_df: pd.DataFrame
-    r2_scores: Dict[str, float]
-    live_signals_df: pd.DataFrame
-    latest_date: pd.Timestamp
-
-
-@dataclass
-class MLPCAOutput:
-    """Container for sign-aligned monthly PCA latent factor discovery (Page 3)."""
-
-    explained_variance: pd.Series
-    asset_loadings_df: pd.DataFrame
-    portfolio_exposures_df: pd.DataFrame
+    target_name: str
+    lookback_start: pd.Timestamp
+    lookback_end: pd.Timestamp
+    selected_groups: List[str]
+    results_by_horizon: Dict[int, DecisionTreeHorizonResult]
+    horizon_summary_df: pd.DataFrame
 
 
 # ---------------------------------------------------------------------------
-# 1. PAGE 1 ENGINE (YEARLY DATA): Historical Performance, Risk & Mix Profiles
+# Core Data Loading & Portfolio Construction (Page 1)
 # ---------------------------------------------------------------------------
 def load_asset_mix_weights(
     case_study_source: Union[str, Path, BinaryIO] = "Case Study.xlsx",
@@ -191,7 +309,7 @@ def load_and_prepare_data(
     include_ytd: bool = False,
     prorate_ytd_funding: bool = False,
 ) -> PortfolioDataset:
-    """Load Excel sheets, align yearly CAD returns, and compute mix returns (Page 1)."""
+    """Load Excel sheets, align yearly CAD returns, and compute mix returns."""
     weights_df = load_asset_mix_weights(case_study_source)
     ref_df = pd.read_excel(case_study_source, sheet_name="Reference Index and Funding")
     etf_yr = pd.read_excel(etf_returns_source, sheet_name="Yearly_Returns_CAD")
@@ -253,6 +371,26 @@ def load_and_prepare_data(
     )
 
 
+def load_within_year_realized_vol(
+    etf_returns_source: Union[str, Path, BinaryIO] = "etf_monthly_and_yearly_total_returns.xlsx",
+    include_ytd: bool = False,
+) -> pd.Series:
+    """Compute within-year annualized realized volatility of the 70/30 proxy from monthly CAD returns."""
+    mo = pd.read_excel(etf_returns_source, sheet_name="Monthly_Returns_CAD")
+    mo["Date"] = pd.to_datetime(mo["Date"])
+    mo["Year_Int"] = mo["Date"].dt.year
+    if not include_ytd:
+        mo = mo.loc[mo["Year_Int"] <= 2025].copy()
+    mo[REFERENCE_PROXY_COL] = (
+        0.70 * mo[ASSET_TO_ETF_MAP["Public Equities"]].astype(float)
+        + 0.30 * mo[ASSET_TO_ETF_MAP["Government Bond"]].astype(float)
+    )
+    return mo.groupby("Year_Int")[REFERENCE_PROXY_COL].std(ddof=1) * np.sqrt(12.0)
+
+
+# ---------------------------------------------------------------------------
+# Performance, Risk, Attribution, FX & Regime Calculations (Page 1)
+# ---------------------------------------------------------------------------
 def compute_summary_metrics(
     yearly_df: pd.DataFrame,
     portfolios: List[str],
@@ -477,647 +615,14 @@ def compute_funding_drag(
     return out
 
 
-# ---------------------------------------------------------------------------
-# 2. MONTHLY DATA LOADER (SHARED BY PAGES 2 & 3)
-# ---------------------------------------------------------------------------
-def load_monthly_portfolio_data(
-    case_study_source: Union[str, Path, BinaryIO] = "Case Study.xlsx",
-    etf_returns_source: Union[str, Path, BinaryIO] = "etf_monthly_and_yearly_total_returns.xlsx",
-    include_ytd: bool = True,
-) -> MonthlyPortfolioDataset:
-    """Load monthly CAD returns, compute portfolio mixes & engineer rolling macro features.
-
-    Parameters
-    ----------
-    include_ytd : bool, default True
-        If True, includes all 213 months (Jan 2009–Sep 2026).
-        If False, restricts to the 204 full-year months (Jan 2009–Dec 2025).
-    """
-    weights_df = load_asset_mix_weights(case_study_source)
-    ref_yr = pd.read_excel(case_study_source, sheet_name="Reference Index and Funding")
-    ref_yr["Year_Int"] = ref_yr["Year"].astype(str).str.extract(r"(\d{4})")[0].astype(int)
-    fund_map = dict(zip(ref_yr["Year_Int"], ref_yr["Funding rate (+30bp)"].astype(float)))
-
-    mo = pd.read_excel(etf_returns_source, sheet_name="Monthly_Returns_CAD")
-    mo["Date"] = pd.to_datetime(mo["Date"])
-    mo["Year_Int"] = mo["Date"].dt.year
-
-    if not include_ytd:
-        mo = mo.loc[mo["Year_Int"] <= 2025].reset_index(drop=True)
-
-    mo["Funding_Ann"] = mo["Year_Int"].map(fund_map)
-    mo[FUNDING_COL] = mo["Funding_Ann"] / 12.0
-
-    for asset, ticker in ASSET_TO_ETF_MAP.items():
-        mo[asset] = mo[ticker].astype(float)
-
-    mix_names = weights_df.index.tolist()
-    for mix in mix_names:
-        w = weights_df.loc[mix]
-        mo[mix] = sum(mo[asset] * float(w[asset]) for asset in weights_df.columns)
-
-    # Monthly 70/30 Reference Proxy = 70% Global Equity (ACWI) + 30% Gov Bond (XGB.TO)
-    mo[REFERENCE_PROXY_COL] = 0.70 * mo["Public Equities"] + 0.30 * mo["Government Bond"]
-
-    # Merge USD/CAD FX monthly returns for FX factors
-    fx_df = pd.read_excel(etf_returns_source, sheet_name="Monthly_FX_USDCAD")
-    fx_df["Date"] = pd.to_datetime(fx_df["Date"])
-    mo = mo.merge(fx_df[["Date", "USDCAD_Rate", "USDCAD_Monthly_Return"]], on="Date", how="left")
-
-    # Rolling FX, Momentum, Macro & Regime features (Pages 2 & 3)
-    mo["FX_Mom_3M"] = (1.0 + mo["USDCAD_Monthly_Return"]).rolling(3).apply(np.prod, raw=True) - 1.0
-    mo["FX_Mom_12M"] = (1.0 + mo["USDCAD_Monthly_Return"]).rolling(12).apply(np.prod, raw=True) - 1.0
-    mo["FX_Vol_6M"] = mo["USDCAD_Monthly_Return"].rolling(6).std() * np.sqrt(12.0)
-    mo["Eq_Mom_3M"] = (1.0 + mo["Public Equities"]).rolling(3).apply(np.prod, raw=True) - 1.0
-    mo["Eq_Mom_12M"] = (1.0 + mo["Public Equities"]).rolling(12).apply(np.prod, raw=True) - 1.0
-    mo["Bond_Mom_12M"] = (1.0 + mo["Government Bond"]).rolling(12).apply(np.prod, raw=True) - 1.0
-    mo["Comm_Mom_12M"] = (1.0 + mo["Commodity"]).rolling(12).apply(np.prod, raw=True) - 1.0
-    mo["Alt_Mom_12M"] = (1.0 + mo["Alternatives"]).rolling(12).apply(np.prod, raw=True) - 1.0
-    mo["RE_Mom_12M"] = (1.0 + mo["Real Estate"]).rolling(12).apply(np.prod, raw=True) - 1.0
-    mo["Eq_Vol_6M"] = mo["Public Equities"].rolling(6).std() * np.sqrt(12.0)
-    mo["Eq_Bond_Corr_12M"] = mo["Public Equities"].rolling(12).corr(mo["Government Bond"])
-    mo["Funding_Rate"] = mo["Funding_Ann"]
-    mo["Cross_Asset_Disp"] = mo[INVESTABLE_ASSETS].std(axis=1)
-
-    # Monthly regime indicators (6M Growth, 6M Inflation, 6M 70/30 Realized Vol)
-    mo["Growth_6M"] = (1.0 + mo["Public Equities"]).rolling(6).apply(np.prod, raw=True) - 1.0
-    mo["Infl_6M"] = (1.0 + mo["Commodity"]).rolling(6).apply(np.prod, raw=True) - 1.0
-    mo["Vol7030_6M"] = mo[REFERENCE_PROXY_COL].rolling(6).std() * np.sqrt(12.0)
-
-    for mix in mix_names:
-        r12_m = (1.0 + mo[mix]).rolling(12).apply(np.prod, raw=True) - 1.0
-        r12_ref = (1.0 + mo[REFERENCE_PROXY_COL]).rolling(12).apply(np.prod, raw=True) - 1.0
-        mo[f"{mix}_Act12M"] = r12_m - r12_ref
-
-    return MonthlyPortfolioDataset(
-        weights_df=weights_df,
-        monthly_df=mo,
-        mix_names=mix_names,
-        all_portfolios=mix_names + [REFERENCE_PROXY_COL],
-        include_ytd=include_ytd,
-        n_months=len(mo),
-    )
-
-
-# ---------------------------------------------------------------------------
-# 3. PAGE 2 ENGINE (MONTHLY DATA): Future Potential Gain/Loss Range Simulator
-# ---------------------------------------------------------------------------
-def run_monthly_forward_simulation(
-    monthly_df: pd.DataFrame,
-    weights_df: pd.DataFrame,
-    horizon_years: int = 5,
-    n_sims: int = 10000,
-    method: str = "student_t",
-    funding_rate: float = 0.0303,
-    vol_multiplier: float = 1.0,
-    block_size: int = 3,
-    seed: int = 42,
-) -> MonthlySimulationOutput:
-    """Simulate future monthly-step total returns, active spreads & intra-horizon Max DD.
-
-    Parameters
-    ----------
-    method : {'student_t', 'block_bootstrap', 'monte_carlo'}
-        - 'student_t': Correlated monthly multivariate Student-t (df=6) capturing fat tails.
-        - 'block_bootstrap': Contiguous monthly block resampling (preserves vol clustering).
-        - 'monte_carlo': Correlated monthly multivariate Gaussian.
-    funding_rate : float
-        Assumed forward annual CAD funding rate (applied monthly as funding_rate / 12).
-    vol_multiplier : float
-        Covariance/dispersion stress multiplier (1.0 = historical monthly baseline).
-    """
-    rng = np.random.default_rng(seed)
-    n_months = int(horizon_years * 12)
-    hist = monthly_df[INVESTABLE_ASSETS].values  # shape (T, 5)
-    T = len(hist)
-
-    if method in ("student_t", "monte_carlo"):
-        mu = hist.mean(axis=0)
-        cov = np.cov(hist, rowvar=False, ddof=1) * (vol_multiplier ** 2)
-        if method == "student_t":
-            df_t = 6.0
-            cov_scale = cov * (df_t - 2.0) / df_t
-            z = rng.multivariate_normal(np.zeros(len(INVESTABLE_ASSETS)), cov_scale, size=(n_sims, n_months))
-            chi2 = rng.chisquare(df_t, size=(n_sims, n_months, 1))
-            draws = mu + z / np.sqrt(chi2 / df_t)
-        else:
-            draws = rng.multivariate_normal(mu, cov, size=(n_sims, n_months))
-    elif method == "block_bootstrap":
-        hist_adj = hist.copy()
-        if vol_multiplier != 1.0:
-            mean_vec = hist_adj.mean(axis=0, keepdims=True)
-            hist_adj = mean_vec + (hist_adj - mean_vec) * vol_multiplier
-        b_len = max(1, min(int(block_size), T - 1))
-        n_blocks = int(np.ceil(n_months / b_len))
-        starts = rng.integers(0, T - b_len + 1, size=(n_sims, n_blocks))
-        offsets = np.arange(b_len)[None, None, :]
-        idx = (starts[:, :, None] + offsets).reshape(n_sims, n_blocks * b_len)[:, :n_months]
-        draws = hist_adj[idx]
-    else:
-        raise ValueError(f"Unsupported monthly simulation method: {method}")
-
-    # Monthly 70/30 Reference Proxy = 30% Gov Bond (idx 0) + 70% Public Equities (idx 1)
-    w_ref = np.array([0.30, 0.70, 0.0, 0.0, 0.0])
-    ref_m = np.clip(np.tensordot(draws, w_ref, axes=([2], [0])), -0.95, None)
-    ref_paths = np.concatenate([np.ones((n_sims, 1)), np.cumprod(1.0 + ref_m, axis=1)], axis=1)
-    ref_cum = ref_paths[:, -1] - 1.0
-
-    fund_m = funding_rate / 12.0
-    terminal_returns: Dict[str, np.ndarray] = {}
-    terminal_active: Dict[str, np.ndarray] = {}
-    max_drawdowns: Dict[str, np.ndarray] = {}
-    fan_rows: List[Dict[str, Any]] = []
-    summary_rows: List[Dict[str, Any]] = []
-
-    all_ports = weights_df.index.tolist() + [REFERENCE_PROXY_COL]
-
-    for p in all_ports:
-        if p == REFERENCE_PROXY_COL:
-            paths = ref_paths
-            cum_ret = ref_cum
-            active_cum = np.zeros(n_sims)
-        else:
-            w_a = weights_df.loc[p, INVESTABLE_ASSETS].values.astype(float)
-            w_f = float(weights_df.loc[p, FUNDING_COL])
-            p_m = np.clip(np.tensordot(draws, w_a, axes=([2], [0])) + w_f * fund_m, -0.95, None)
-            paths = np.concatenate([np.ones((n_sims, 1)), np.cumprod(1.0 + p_m, axis=1)], axis=1)
-            cum_ret = paths[:, -1] - 1.0
-            active_cum = cum_ret - ref_cum
-
-        run_max = np.maximum.accumulate(paths, axis=1)
-        mdd_paths = (paths / run_max - 1.0).min(axis=1)
-
-        terminal_returns[p] = cum_ret
-        terminal_active[p] = active_cum
-        max_drawdowns[p] = mdd_paths
-
-        # Monthly wealth fan cone ($100 initial investment)
-        for mo_idx in range(n_months + 1):
-            w_mo = 100.0 * paths[:, mo_idx]
-            fan_rows.append(
-                {
-                    "Portfolio": p,
-                    "Month": mo_idx,
-                    "Year_Frac": mo_idx / 12.0,
-                    "P5": float(np.percentile(w_mo, 5)),
-                    "P25": float(np.percentile(w_mo, 25)),
-                    "P50": float(np.percentile(w_mo, 50)),
-                    "P75": float(np.percentile(w_mo, 75)),
-                    "P95": float(np.percentile(w_mo, 95)),
-                }
-            )
-
-        p5_val = float(np.percentile(cum_ret, 5))
-        cvar_95 = float(cum_ret[cum_ret <= p5_val].mean())
-
-        summary_rows.append(
-            {
-                "Portfolio": p,
-                "P5 (Bear)": p5_val,
-                "P25": float(np.percentile(cum_ret, 25)),
-                "P50 (Median)": float(np.percentile(cum_ret, 50)),
-                "P75": float(np.percentile(cum_ret, 75)),
-                "P95 (Bull)": float(np.percentile(cum_ret, 95)),
-                "CVaR 95%": cvar_95,
-                "Median MaxDD": float(np.percentile(mdd_paths, 50)),
-                "P5 MaxDD (Stress)": float(np.percentile(mdd_paths, 5)),
-                "Prob > 0%": float((cum_ret > 0).mean()),
-                "Active P5": float(np.percentile(active_cum, 5)) if p != REFERENCE_PROXY_COL else 0.0,
-                "Active Median": float(np.percentile(active_cum, 50)) if p != REFERENCE_PROXY_COL else 0.0,
-                "Active P95": float(np.percentile(active_cum, 95)) if p != REFERENCE_PROXY_COL else 0.0,
-                "Prob Beat 70/30": float((active_cum > 0).mean()) if p != REFERENCE_PROXY_COL else np.nan,
-            }
-        )
-
-    return MonthlySimulationOutput(
-        summary_df=pd.DataFrame(summary_rows).set_index("Portfolio"),
-        terminal_returns=terminal_returns,
-        terminal_active=terminal_active,
-        max_drawdowns=max_drawdowns,
-        fan_df=pd.DataFrame(fan_rows),
-        horizon_years=horizon_years,
-        horizon_months=n_months,
-        n_sims=n_sims,
-        method=method,
-        funding_rate=funding_rate,
-        calibration_months=T,
-    )
-
-
-def compute_monthly_funding_sensitivity(
-    monthly_df: pd.DataFrame,
-    weights_df: pd.DataFrame,
-    horizon_years: int = 1,
-    method: str = "student_t",
-    rates: Optional[List[float]] = None,
-    n_sims: int = 5000,
-    seed: int = 42,
-) -> pd.DataFrame:
-    """Sweep forward funding rates under monthly-step simulation."""
-    if rates is None:
-        rates = [0.005, 0.0144, 0.025, 0.0303, 0.04, 0.05, 0.06]
-    rows: List[Dict[str, Any]] = []
-    for fr in rates:
-        sim = run_monthly_forward_simulation(
-            monthly_df,
-            weights_df,
-            horizon_years=horizon_years,
-            n_sims=n_sims,
-            method=method,
-            funding_rate=fr,
-            seed=seed,
-        )
-        for mix in weights_df.index:
-            s = sim.summary_df.loc[mix]
-            rows.append(
-                {
-                    "Funding Rate": fr,
-                    "Portfolio": mix,
-                    "Median Return": float(s["P50 (Median)"]),
-                    "P5 (Bear)": float(s["P5 (Bear)"]),
-                    "P5 MaxDD (Stress)": float(s["P5 MaxDD (Stress)"]),
-                    "Active Median": float(s["Active Median"]),
-                    "Active P5": float(s["Active P5"]),
-                    "Active P95": float(s["Active P95"]),
-                    "Prob Beat 70/30": float(s["Prob Beat 70/30"]),
-                }
-            )
-    return pd.DataFrame(rows)
-
-
-# ---------------------------------------------------------------------------
-# 4. PAGE 3 ENGINE (MONTHLY DATA): Machine Learning Pattern & Signal Detection
-# ---------------------------------------------------------------------------
-def run_monthly_ml_regime_detection(
-    monthly_df: pd.DataFrame,
-    mix_names: List[str],
-    n_regimes: int = 3,
-    random_state: int = 42,
-) -> MLRegimeOutput:
-    """Detect latent macro market regimes using Gaussian Mixture Modeling (GMM) on monthly data."""
-    reg_cols = [
-        "Eq_Mom_12M",
-        "Bond_Mom_12M",
-        "Comm_Mom_12M",
-        "Eq_Vol_6M",
-        "Eq_Bond_Corr_12M",
-        "Funding_Rate",
-    ]
-    keep_cols = ["Date"] + reg_cols + mix_names + [REFERENCE_PROXY_COL]
-    reg_df = monthly_df[keep_cols].dropna().copy().reset_index(drop=True)
-
-    X = StandardScaler().fit_transform(reg_df[reg_cols].values)
-    gmm = GaussianMixture(
-        n_components=n_regimes,
-        covariance_type="full",
-        random_state=random_state,
-        n_init=15,
-    )
-    reg_df["Cluster"] = gmm.fit_predict(X)
-    probs = gmm.predict_proba(X)
-
-    centroids_raw = reg_df.groupby("Cluster")[reg_cols].mean()
-
-    # Deterministic economic labeling of the 3 clusters
-    high_rate_c = int(centroids_raw["Funding_Rate"].idxmax())
-    remaining = [int(c) for c in centroids_raw.index if int(c) != high_rate_c]
-    low_corr_c = int(centroids_raw.loc[remaining, "Eq_Bond_Corr_12M"].idxmin())
-    boom_c = [c for c in remaining if c != low_corr_c][0]
-
-    label_map = {
-        low_corr_c: "Low-Rate / Bond-Diversified",
-        boom_c: "Reflationary / Low-Vol Boom",
-        high_rate_c: "Higher-Rate / Positive Corr",
-    }
-
-    reg_df["Regime"] = reg_df["Cluster"].map(label_map)
-    for cid, lbl in label_map.items():
-        reg_df[f"Prob_{lbl}"] = probs[:, cid]
-    reg_df["Confidence"] = probs.max(axis=1)
-
-    centroids_df = centroids_raw.rename(index=label_map).reindex(REGIME_ORDER)
-
-    perf_rows: List[Dict[str, Any]] = []
-    all_ports = mix_names + [REFERENCE_PROXY_COL]
-    for lbl in REGIME_ORDER:
-        sub = reg_df[reg_df["Regime"] == lbl]
-        if sub.empty:
-            continue
-        for p in all_ports:
-            ann_ret = float((1.0 + sub[p].mean()) ** 12 - 1.0)
-            ann_vol = float(sub[p].std(ddof=1) * np.sqrt(12.0))
-            act_ann = float((sub[p] - sub[REFERENCE_PROXY_COL]).mean() * 12.0)
-            win_rate = float((sub[p] > sub[REFERENCE_PROXY_COL]).mean()) if p != REFERENCE_PROXY_COL else np.nan
-            perf_rows.append(
-                {
-                    "Regime": lbl,
-                    "Months": len(sub),
-                    "Share of Sample": len(sub) / len(reg_df),
-                    "Portfolio": p,
-                    "Ann. Return": ann_ret,
-                    "Ann. Volatility": ann_vol,
-                    "Ann. Active vs 70/30": act_ann,
-                    "Monthly Beat Rate": win_rate,
-                }
-            )
-
-    reg_seq = reg_df["Regime"].values
-    trans_mat = pd.crosstab(
-        pd.Series(reg_seq[:-1], name="From"),
-        pd.Series(reg_seq[1:], name="To"),
-        normalize="index",
-    ).reindex(index=REGIME_ORDER, columns=REGIME_ORDER, fill_value=0.0)
-
-    latest = reg_df.iloc[-1]
-    return MLRegimeOutput(
-        timeline_df=reg_df,
-        conditional_perf_df=pd.DataFrame(perf_rows),
-        centroids_df=centroids_df,
-        transition_matrix=trans_mat,
-        latest_regime=str(latest["Regime"]),
-        latest_confidence=float(latest["Confidence"]),
-        latest_date=pd.Timestamp(latest["Date"]),
-    )
-
-
-def run_monthly_ml_anomaly_detection(
-    monthly_df: pd.DataFrame,
-    contamination: float = 0.07,
-    random_state: int = 42,
-) -> MLAnomalyOutput:
-    """Detect tail-risk shocks and cross-asset anomalies via Isolation Forest on monthly data."""
-    anom_df = monthly_df[["Date"] + INVESTABLE_ASSETS].copy().reset_index(drop=True)
-    anom_df["Cross_Asset_Disp"] = anom_df[INVESTABLE_ASSETS].std(axis=1)
-    feat_cols = INVESTABLE_ASSETS + ["Cross_Asset_Disp"]
-
-    X = StandardScaler().fit_transform(anom_df[feat_cols].values)
-    iso = IsolationForest(contamination=contamination, random_state=random_state)
-    anom_df["Anomaly_Flag"] = iso.fit_predict(X) == -1
-    anom_df["Anomaly_Score"] = -iso.decision_function(X)
-
-    top_anomalies = (
-        anom_df.sort_values("Anomaly_Score", ascending=False)
-        .head(10)
-        .reset_index(drop=True)
-    )
-    latest = anom_df.iloc[-1]
-    return MLAnomalyOutput(
-        timeline_df=anom_df,
-        top_anomalies_df=top_anomalies,
-        n_flagged=int(anom_df["Anomaly_Flag"].sum()),
-        latest_date=pd.Timestamp(latest["Date"]),
-        latest_score=float(latest["Anomaly_Score"]),
-        latest_flagged=bool(latest["Anomaly_Flag"]),
-    )
-
-
-def run_monthly_ml_driver_signals(
-    monthly_df: pd.DataFrame,
-    mix_names: List[str],
-    random_state: int = 42,
-) -> MLDriverOutput:
-    """Quantify macro signal drivers of 12M rolling active returns via Random Forest + Z-scores."""
-    driver_cols = [
-        "Funding_Rate",
-        "Eq_Bond_Corr_12M",
-        "Comm_Mom_12M",
-        "Bond_Mom_12M",
-        "Eq_Mom_12M",
-        "Eq_Vol_6M",
-    ]
-    nice_names = {
-        "Funding_Rate": "Funding Rate (+30bp)",
-        "Eq_Bond_Corr_12M": "Stock–Bond 12M Corr",
-        "Comm_Mom_12M": "Commodity 12M Mom",
-        "Bond_Mom_12M": "Bond 12M Mom",
-        "Eq_Mom_12M": "Equity 12M Mom",
-        "Eq_Vol_6M": "Equity 6M Realized Vol",
-    }
-
-    target_cols = [f"{m}_Act12M" for m in mix_names]
-    valid = monthly_df[["Date"] + driver_cols + target_cols].dropna().copy().reset_index(drop=True)
-
-    imp_rows: List[Dict[str, Any]] = []
-    r2_scores: Dict[str, float] = {}
-    for mix in mix_names:
-        rf = RandomForestRegressor(n_estimators=200, max_depth=4, random_state=random_state)
-        rf.fit(valid[driver_cols].values, valid[f"{mix}_Act12M"].values)
-        r2_scores[mix] = float(rf.score(valid[driver_cols].values, valid[f"{mix}_Act12M"].values))
-        for col, val in zip(driver_cols, rf.feature_importances_):
-            imp_rows.append(
-                {
-                    "Portfolio": mix,
-                    "Feature": nice_names[col],
-                    "Importance": float(val),
-                }
-            )
-
-    latest = valid.iloc[-1]
-    sig_rows: List[Dict[str, Any]] = []
-    for col in driver_cols:
-        hist_mean = float(valid[col].mean())
-        hist_std = float(valid[col].std(ddof=1))
-        curr = float(latest[col])
-        z = (curr - hist_mean) / hist_std if hist_std > 0 else 0.0
-        status = "Elevated (+)" if z >= 0.75 else ("Depressed (−)" if z <= -0.75 else "Neutral")
-        sig_rows.append(
-            {
-                "Macro Signal": nice_names[col],
-                "Latest Value": curr,
-                "Historical Mean": hist_mean,
-                "Z-Score": z,
-                "Signal State": status,
-                "Is_Corr": col == "Eq_Bond_Corr_12M",
-            }
-        )
-
-    return MLDriverOutput(
-        importance_df=pd.DataFrame(imp_rows),
-        r2_scores=r2_scores,
-        live_signals_df=pd.DataFrame(sig_rows),
-        latest_date=pd.Timestamp(latest["Date"]),
-    )
-
-
-def run_monthly_ml_pca_factors(
-    monthly_df: pd.DataFrame,
-    weights_df: pd.DataFrame,
-) -> MLPCAOutput:
-    """Extract 3 sign-aligned orthogonal latent risk factors via PCA on monthly returns."""
-    X = StandardScaler().fit_transform(monthly_df[INVESTABLE_ASSETS].values)
-    pca = PCA(n_components=3).fit(X)
-    comps = pca.components_.copy()
-
-    # Sign-align for economic interpretability
-    if comps[0, 1] < 0:  # PC1 positive on Public Equities
-        comps[0] *= -1
-    if comps[1, 2] < 0:  # PC2 positive on Commodity
-        comps[1] *= -1
-    if comps[2, 0] < 0:  # PC3 positive on Government Bond
-        comps[2] *= -1
-
-    factor_names = [
-        f"PC1: Risk-On / Growth ({pca.explained_variance_ratio_[0]:.1%})",
-        f"PC2: Inflation / Commodity ({pca.explained_variance_ratio_[1]:.1%})",
-        f"PC3: Rates / Duration ({pca.explained_variance_ratio_[2]:.1%})",
-    ]
-
-    asset_loadings = pd.DataFrame(comps.T, index=INVESTABLE_ASSETS, columns=factor_names)
-
-    port_exposures: Dict[str, np.ndarray] = {}
-    for mix in weights_df.index:
-        w = weights_df.loc[mix, INVESTABLE_ASSETS].values.astype(float)
-        port_exposures[mix] = w @ comps.T
-    port_exposures[REFERENCE_PROXY_COL] = np.array([0.30, 0.70, 0.0, 0.0, 0.0]) @ comps.T
-
-    return MLPCAOutput(
-        explained_variance=pd.Series(pca.explained_variance_ratio_, index=factor_names),
-        asset_loadings_df=asset_loadings,
-        portfolio_exposures_df=pd.DataFrame(port_exposures, index=factor_names).T,
-    )
-
-
-
-
-# ---------------------------------------------------------------------------
-# 1B. PAGE 1 REGIME ENGINE (YEARLY DATA): 4 Economic Regimes & High/Low Vol
-# ---------------------------------------------------------------------------
-ECON_REGIME_ORDER: List[str] = [
-    "High Growth / Low Inflation (Goldilocks)",
-    "High Growth / High Inflation (Reflation)",
-    "Low Growth / Low Inflation (Slowdown)",
-    "Low Growth / High Inflation (Stagflation)",
-]
-
-VOL_REGIME_ORDER: List[str] = [
-    "Low Volatility",
-    "High Volatility",
-]
-
-
-@dataclass
-class Page1RegimeOutput:
-    """Container for Page 1 4-Quadrant Economic Regimes and High/Low Vol Regimes."""
-
-    yearly_classified_df: pd.DataFrame
-    econ_summary_df: pd.DataFrame
-    vol_summary_df: pd.DataFrame
-    growth_median: float
-    inflation_median: float
-    vol_median: float
-
-
-def compute_economic_and_vol_regimes(
-    yearly_df: pd.DataFrame,
-    monthly_df: pd.DataFrame,
-    portfolios: List[str],
-    reference_col: str = REFERENCE_COL,
-) -> Page1RegimeOutput:
-    """Classify each calendar year into 4 Growth x Inflation regimes and High/Low Vol regimes.
-
-    - Growth Proxy: Public Equities (ACWI) annual return vs. sample median.
-    - Inflation Proxy: Commodity (DBC) annual return vs. sample median.
-    - Volatility Proxy: Within-year annualized realized volatility of the 70/30 monthly proxy
-      vs. sample median.
-    """
-    df = yearly_df.copy()
-    df["Year_Int"] = df["Year"].str.extract(r"(\d{4})")[0].astype(int)
-
-    # Within-year annualized realized volatility of 70/30 monthly proxy
-    yr_vol = monthly_df.groupby("Year_Int")[REFERENCE_PROXY_COL].std(ddof=1) * np.sqrt(12.0)
-    df["Realized_Vol"] = df["Year_Int"].map(yr_vol)
-
-    growth_med = float(df["Public Equities"].median())
-    infl_med = float(df["Commodity"].median())
-    vol_med = float(df["Realized_Vol"].median())
-
-    def _econ_label(row: pd.Series) -> str:
-        hi_g = row["Public Equities"] >= growth_med
-        hi_i = row["Commodity"] >= infl_med
-        if hi_g and not hi_i:
-            return "High Growth / Low Inflation (Goldilocks)"
-        if hi_g and hi_i:
-            return "High Growth / High Inflation (Reflation)"
-        if not hi_g and not hi_i:
-            return "Low Growth / Low Inflation (Slowdown)"
-        return "Low Growth / High Inflation (Stagflation)"
-
-    df["Econ_Regime"] = df.apply(_econ_label, axis=1)
-    df["Vol_Regime"] = np.where(df["Realized_Vol"] >= vol_med, "High Volatility", "Low Volatility")
-
-    def _summarize(group_col: str, order: List[str]) -> pd.DataFrame:
-        rows: List[Dict[str, Any]] = []
-        for reg in order:
-            sub = df[df[group_col] == reg]
-            if sub.empty:
-                continue
-            yrs_str = ", ".join(sub["Year"].tolist())
-            avg_vol = float(sub["Realized_Vol"].mean())
-            for p in portfolios:
-                mean_r = float(sub[p].mean())
-                act_r = float((sub[p] - sub[reference_col]).mean())
-                win_r = float((sub[p] > sub[reference_col]).mean()) if p != reference_col else np.nan
-                rows.append(
-                    {
-                        "Regime": reg,
-                        "Years Count": len(sub),
-                        "Years": yrs_str,
-                        "Avg Realized Vol": avg_vol,
-                        "Portfolio": p,
-                        "Mean Annual Return": mean_r,
-                        "Mean Active vs 70/30": act_r,
-                        "Beat 70/30 Rate": win_r,
-                    }
-                )
-        return pd.DataFrame(rows)
-
-    return Page1RegimeOutput(
-        yearly_classified_df=df,
-        econ_summary_df=_summarize("Econ_Regime", ECON_REGIME_ORDER),
-        vol_summary_df=_summarize("Vol_Regime", VOL_REGIME_ORDER),
-        growth_median=growth_med,
-        inflation_median=infl_med,
-        vol_median=vol_med,
-    )
-
-
-
-
-# ---------------------------------------------------------------------------
-# 1C. PAGE 1 FX ENGINE (YEARLY DATA): Local vs. FX Return Contribution (CAD)
-# ---------------------------------------------------------------------------
-ASSET_TO_ETF_LOCAL_MAP: Dict[str, str] = {
-    "Government Bond": "XGB.TO",
-    "Public Equities": "ACWI",
-    "Commodity": "DBC",
-    "Alternatives": "ALT_EW_Local",
-    "Real Estate": "RWO",
-}
-
-USD_ASSETS: List[str] = ["Public Equities", "Commodity", "Alternatives", "Real Estate"]
-
-
-@dataclass
-class Page1FXOutput:
-    """Container for Page 1 yearly FX return contribution analysis."""
-
-    yearly_fx_df: pd.DataFrame
-    summary_df: pd.DataFrame
-
-
 def compute_fx_contribution(
     yearly_df: pd.DataFrame,
     weights_df: pd.DataFrame,
     etf_returns_source: Union[str, Path, BinaryIO] = "etf_monthly_and_yearly_total_returns.xlsx",
     include_ytd: bool = False,
     n_years_cagr: float = 17.0,
-) -> Page1FXOutput:
-    """Decompose each mix's yearly CAD return into Local Return + FX Contribution.
-
-    Exact additive yearly decomposition:
-        FX_Contribution_t = Total_CAD_Return_t - Local_Return_t
-    where Government Bond (XGB.TO) and CAD Funding have 0% FX impact.
-    """
+) -> FXContributionOutput:
+    """Decompose each mix's yearly CAD return into Local Return + FX Contribution."""
     etf_cad = pd.read_excel(etf_returns_source, sheet_name="Yearly_Returns_CAD")
     etf_loc = pd.read_excel(etf_returns_source, sheet_name="Yearly_Returns_Local")
 
@@ -1177,327 +682,1256 @@ def compute_fx_contribution(
             }
         )
 
-    return Page1FXOutput(
+    return FXContributionOutput(
         yearly_fx_df=pd.DataFrame(yearly_data),
         summary_df=pd.DataFrame(summary_rows).set_index("Portfolio"),
     )
 
 
-
-
-# ---------------------------------------------------------------------------
-# 4B. PAGE 3 ENGINE (MONTHLY DATA): Tree-Based Explainable Bucket Regression
-# ---------------------------------------------------------------------------
-TREE_FEATURE_LABELS: Dict[str, str] = {
-    "FX_Mom_3M": "FX: USD/CAD 3M Mom",
-    "FX_Mom_12M": "FX: USD/CAD 12M Mom",
-    "FX_Vol_6M": "FX: USD/CAD 6M Vol",
-    "Eq_Mom_3M": "Mom: Equities 3M",
-    "Eq_Mom_12M": "Mom: Equities 12M",
-    "Bond_Mom_12M": "Mom: Gov Bonds 12M",
-    "Comm_Mom_12M": "Mom: Commodity 12M",
-    "Alt_Mom_12M": "Mom: Alternatives 12M",
-    "RE_Mom_12M": "Mom: Real Estate 12M",
-    "Eq_Vol_6M": "Risk: Equity 6M Vol",
-    "Eq_Bond_Corr_12M": "Macro: Stock–Bond Corr",
-    "Funding_Rate": "Macro: CAD Funding Rate",
-    "Cross_Asset_Disp": "Risk: Cross-Asset Disp",
-}
-
-BUCKET_LABELS: Dict[int, str] = {
-    1: "B1: Strong Bear",
-    2: "B2: Mild Bear",
-    3: "B3: Neutral / Flat",
-    4: "B4: Mild Bull",
-    5: "B5: Strong Bull",
-}
-
-
-@dataclass
-class TreeBucketRegressionOutput:
-    """Container for tree-based explainable forward bucketed-return regression."""
-
-    summary_df: pd.DataFrame
-    local_contribs_df: pd.DataFrame
-    global_importance_df: pd.DataFrame
-    oos_tracking_df: pd.DataFrame
-    latest_date: pd.Timestamp
-    forward_months: int
-
-
-def _gbr_exact_tree_contributions(
-    model: GradientBoostingRegressor,
-    x_row: np.ndarray,
-) -> Tuple[float, np.ndarray, float]:
-    """Exact Saabas/TreeInterpreter additive path decomposition for GradientBoostingRegressor.
-
-    Guarantees `base_val + contributions.sum() == model.predict(x_row)` to machine precision.
-    """
-    base_val = float(model.init_.predict(x_row.reshape(1, -1)).ravel()[0])
-    contribs = np.zeros(len(x_row), dtype=float)
-    lr = float(model.learning_rate)
-
-    for est_arr in model.estimators_:
-        tree = est_arr[0].tree_
-        base_val += lr * float(tree.value[0].ravel()[0])
-        node = 0
-        while tree.children_left[node] != tree.children_right[node]:
-            feat_idx = int(tree.feature[node])
-            thresh = float(tree.threshold[node])
-            next_node = (
-                int(tree.children_left[node])
-                if x_row[feat_idx] <= thresh
-                else int(tree.children_right[node])
-            )
-            delta = float(tree.value[next_node].ravel()[0] - tree.value[node].ravel()[0])
-            contribs[feat_idx] += lr * delta
-            node = next_node
-
-    pred = base_val + float(contribs.sum())
-    return base_val, contribs, pred
-
-
-def run_tree_explainable_bucket_regression(
-    monthly_df: pd.DataFrame,
+def compute_economic_and_vol_regimes(
+    yearly_df: pd.DataFrame,
+    within_year_vol: pd.Series,
     portfolios: List[str],
-    forward_months: int = 3,
-    random_state: int = 42,
-) -> TreeBucketRegressionOutput:
-    """Train explainable Gradient Boosting Trees to predict forward return buckets (1–5).
+    reference_col: str = REFERENCE_COL,
+) -> RegimeAnalysisOutput:
+    """Classify each calendar year into 4 Growth x Inflation regimes and High/Low Vol regimes."""
+    df = yearly_df.copy()
+    df["Year_Int"] = df["Year"].str.extract(r"(\d{4})")[0].astype(int)
+    df["Realized_Vol"] = df["Year_Int"].map(within_year_vol)
 
-    Uses FX (USD/CAD 3M/12M momentum & 6M vol), Cross-Asset Momentum, Volatility,
-    Stock–Bond Correlation, CAD Funding Rate, and Cross-Asset Dispersion.
-    Evaluates out-of-sample on a purged chronological 75%/25% split and extracts exact
-    local tree-path feature contributions for the latest month.
-    """
-    feat_cols = list(TREE_FEATURE_LABELS.keys())
-    latest_valid_feats = monthly_df[["Date"] + feat_cols].dropna().iloc[-1]
-    latest_date = pd.Timestamp(latest_valid_feats["Date"])
-    latest_x = latest_valid_feats[feat_cols].values.astype(float)
+    growth_med = float(df["Public Equities"].median())
+    infl_med = float(df["Commodity"].median())
+    vol_med = float(df["Realized_Vol"].median())
 
-    summary_rows: List[Dict[str, Any]] = []
-    local_rows: List[Dict[str, Any]] = []
-    global_rows: List[Dict[str, Any]] = []
-    oos_rows: List[Dict[str, Any]] = []
-
-    for p in portfolios:
-        fwd_ret = (1.0 + monthly_df[p]).rolling(forward_months).apply(np.prod, raw=True).shift(-forward_months) - 1.0
-        df_p = monthly_df[["Date"] + feat_cols].copy()
-        df_p["Fwd_Ret"] = fwd_ret
-        valid = df_p.dropna().reset_index(drop=True)
-
-        # Purged chronological 75% / 25% out-of-sample split
-        split_idx = int(len(valid) * 0.75)
-        train_df = valid.iloc[: split_idx - forward_months].copy()
-        test_df = valid.iloc[split_idx:].copy()
-
-        q_train = np.quantile(train_df["Fwd_Ret"].values, [0.2, 0.4, 0.6, 0.8])
-        y_train = np.digitize(train_df["Fwd_Ret"].values, q_train) + 1
-        y_test = np.digitize(test_df["Fwd_Ret"].values, q_train) + 1
-
-        gbr_oos = GradientBoostingRegressor(
-            n_estimators=100, learning_rate=0.04, max_depth=2, subsample=0.8, random_state=random_state
-        )
-        gbr_oos.fit(train_df[feat_cols].values, y_train)
-        preds_oos = np.clip(gbr_oos.predict(test_df[feat_cols].values), 1.0, 5.0)
-
-        mae_oos = float(mean_absolute_error(y_test, preds_oos))
-        within1_oos = float(np.mean(np.abs(y_test - np.round(preds_oos)) <= 1))
-
-        # OOS Permutation Importance
-        perm = permutation_importance(
-            gbr_oos, test_df[feat_cols].values, y_test, n_repeats=10, random_state=random_state
-        )
-
-        for dt_v, act_b, prd_b in zip(test_df["Date"], y_test, preds_oos):
-            oos_rows.append(
-                {
-                    "Portfolio": p,
-                    "Date": pd.Timestamp(dt_v),
-                    "Actual Bucket": int(act_b),
-                    "Predicted Bucket": float(prd_b),
-                }
-            )
-
-        # Full model trained up to latest labeled month for live Sep 2026 forecast
-        q_full = np.quantile(valid["Fwd_Ret"].values, [0.2, 0.4, 0.6, 0.8])
-        y_full = np.digitize(valid["Fwd_Ret"].values, q_full) + 1
-        gbr_full = GradientBoostingRegressor(
-            n_estimators=100, learning_rate=0.04, max_depth=2, subsample=0.8, random_state=random_state
-        )
-        gbr_full.fit(valid[feat_cols].values, y_full)
-
-        base_v, contribs, exact_pred = _gbr_exact_tree_contributions(gbr_full, latest_x)
-        pred_clipped = float(np.clip(exact_pred, 1.0, 5.0))
-        bucket_int = int(np.clip(round(pred_clipped), 1, 5))
-
-        bucket_means = [float(valid.loc[y_full == b, "Fwd_Ret"].mean()) for b in range(1, 6)]
-        implied_ret = float(np.interp(pred_clipped, [1, 2, 3, 4, 5], bucket_means))
-
-        summary_rows.append(
-            {
-                "Portfolio": p,
-                "Base Bucket": base_v,
-                "Predicted Bucket (1–5)": pred_clipped,
-                "Bucket Label": BUCKET_LABELS[bucket_int],
-                f"Implied {forward_months}M Return": implied_ret,
-                "OOS MAE (Buckets)": mae_oos,
-                "Within-1-Bucket Acc": within1_oos,
-            }
-        )
-
-        for idx_f, col in enumerate(feat_cols):
-            lbl = TREE_FEATURE_LABELS[col]
-            group = lbl.split(":")[0]
-            local_rows.append(
-                {
-                    "Portfolio": p,
-                    "Feature": lbl,
-                    "Factor Group": group,
-                    "Latest Value": float(latest_x[idx_f]),
-                    "Contribution (Buckets)": float(contribs[idx_f]),
-                }
-            )
-            global_rows.append(
-                {
-                    "Portfolio": p,
-                    "Feature": lbl,
-                    "Factor Group": group,
-                    "Tree Split Importance": float(gbr_full.feature_importances_[idx_f]),
-                    "OOS Perm Importance": float(max(0.0, perm.importances_mean[idx_f])),
-                }
-            )
-
-    return TreeBucketRegressionOutput(
-        summary_df=pd.DataFrame(summary_rows).set_index("Portfolio"),
-        local_contribs_df=pd.DataFrame(local_rows),
-        global_importance_df=pd.DataFrame(global_rows),
-        oos_tracking_df=pd.DataFrame(oos_rows),
-        latest_date=latest_date,
-        forward_months=forward_months,
-    )
-
-
-# ---------------------------------------------------------------------------
-# 4C. PAGE 3 ENGINE (MONTHLY DATA): Regime-Conditioned Future Performance
-# ---------------------------------------------------------------------------
-@dataclass
-class RegimeFuturePerformanceOutput:
-    """Container for future portfolio performance conditioned on 4 Econ & 2 Vol Regimes."""
-
-    econ_future_df: pd.DataFrame
-    vol_future_df: pd.DataFrame
-    latest_econ_regime: str
-    latest_vol_regime: str
-    latest_vol_value: float
-    growth_median: float
-    inflation_median: float
-    vol_median: float
-    horizon_years: int
-    funding_rate: float
-    latest_date: pd.Timestamp
-
-
-def compute_regime_conditioned_future_performance(
-    monthly_df: pd.DataFrame,
-    weights_df: pd.DataFrame,
-    horizon_years: int = 1,
-    funding_rate: float = 0.0303,
-    n_sims: int = 4000,
-    method: str = "student_t",
-    seed: int = 42,
-) -> RegimeFuturePerformanceOutput:
-    """Simulate future performance conditional on each of the 4 Economic Regimes & High/Low Vol.
-
-    Classifies monthly observations using rolling 6M Growth (ACWI), 6M Inflation (DBC),
-    and 6M realized 70/30 volatility vs. sample medians, then runs correlated monthly
-    simulations calibrated strictly to each regime's return distribution.
-    """
-    reg_df = monthly_df.dropna(subset=["Growth_6M", "Infl_6M", "Vol7030_6M"]).copy().reset_index(drop=True)
-    g_med = float(reg_df["Growth_6M"].median())
-    i_med = float(reg_df["Infl_6M"].median())
-    v_med = float(reg_df["Vol7030_6M"].median())
-
-    def _econ4(r: pd.Series) -> str:
-        hg = r["Growth_6M"] >= g_med
-        hi = r["Infl_6M"] >= i_med
-        if hg and not hi:
+    def _econ_label(row: pd.Series) -> str:
+        hi_g = row["Public Equities"] >= growth_med
+        hi_i = row["Commodity"] >= infl_med
+        if hi_g and not hi_i:
             return "High Growth / Low Inflation (Goldilocks)"
-        if hg and hi:
+        if hi_g and hi_i:
             return "High Growth / High Inflation (Reflation)"
-        if not hg and not hi:
+        if not hi_g and not hi_i:
             return "Low Growth / Low Inflation (Slowdown)"
         return "Low Growth / High Inflation (Stagflation)"
 
-    reg_df["Econ_Regime"] = reg_df.apply(_econ4, axis=1)
-    reg_df["Vol_Regime"] = np.where(reg_df["Vol7030_6M"] >= v_med, "High Volatility", "Low Volatility")
+    df["Econ_Regime"] = df.apply(_econ_label, axis=1)
+    df["Vol_Regime"] = np.where(df["Realized_Vol"] >= vol_med, "High Volatility", "Low Volatility")
 
-    def _run_group(group_col: str, order: List[str]) -> pd.DataFrame:
+    def _summarize(group_col: str, order: List[str]) -> pd.DataFrame:
         rows: List[Dict[str, Any]] = []
-        for idx_r, r_lbl in enumerate(order):
-            sub = reg_df[reg_df[group_col] == r_lbl]
-            if len(sub) < 6:
+        for reg in order:
+            sub = df[df[group_col] == reg]
+            if sub.empty:
                 continue
-            sim = run_monthly_forward_simulation(
-                sub,
-                weights_df,
-                horizon_years=horizon_years,
-                n_sims=n_sims,
-                method=method,
-                funding_rate=funding_rate,
-                seed=seed + idx_r,
-            )
-            for p, srow in sim.summary_df.iterrows():
+            yrs_str = ", ".join(sub["Year"].tolist())
+            avg_vol = float(sub["Realized_Vol"].mean())
+            for p in portfolios:
+                mean_r = float(sub[p].mean())
+                act_r = float((sub[p] - sub[reference_col]).mean())
+                win_r = float((sub[p] > sub[reference_col]).mean()) if p != reference_col else np.nan
                 rows.append(
                     {
-                        "Regime": r_lbl,
-                        "Sample Months": len(sub),
+                        "Regime": reg,
+                        "Years Count": len(sub),
+                        "Years": yrs_str,
+                        "Avg Realized Vol": avg_vol,
                         "Portfolio": p,
-                        "P5 (Bear)": float(srow["P5 (Bear)"]),
-                        "P50 (Median)": float(srow["P50 (Median)"]),
-                        "P95 (Bull)": float(srow["P95 (Bull)"]),
-                        "Active Median": float(srow["Active Median"]),
-                        "Prob Beat 70/30": float(srow["Prob Beat 70/30"]) if pd.notna(srow["Prob Beat 70/30"]) else np.nan,
-                        "P5 MaxDD (Stress)": float(srow["P5 MaxDD (Stress)"]),
+                        "Mean Annual Return": mean_r,
+                        "Mean Active vs 70/30": act_r,
+                        "Beat 70/30 Rate": win_r,
                     }
                 )
         return pd.DataFrame(rows)
 
-    econ_future = _run_group("Econ_Regime", ECON_REGIME_ORDER)
-    vol_future = _run_group("Vol_Regime", VOL_REGIME_ORDER)
-
-    latest = reg_df.iloc[-1]
-    return RegimeFuturePerformanceOutput(
-        econ_future_df=econ_future,
-        vol_future_df=vol_future,
-        latest_econ_regime=str(latest["Econ_Regime"]),
-        latest_vol_regime=str(latest["Vol_Regime"]),
-        latest_vol_value=float(latest["Vol7030_6M"]),
-        growth_median=g_med,
-        inflation_median=i_med,
-        vol_median=v_med,
-        horizon_years=horizon_years,
-        funding_rate=funding_rate,
-        latest_date=pd.Timestamp(latest["Date"]),
+    return RegimeAnalysisOutput(
+        yearly_classified_df=df,
+        econ_summary_df=_summarize("Econ_Regime", ECON_REGIME_ORDER),
+        vol_summary_df=_summarize("Vol_Regime", VOL_REGIME_ORDER),
+        growth_median=growth_med,
+        inflation_median=infl_med,
+        vol_median=vol_med,
     )
 
 
+# ---------------------------------------------------------------------------
+# Page 2 — Monthly Data Loader, Factor Engineering & Decision Tree Engine
+# ---------------------------------------------------------------------------
+def _rolling_cum_return(series: pd.Series, window: int) -> pd.Series:
+    """Compute trailing compounded cumulative return over `window` months."""
+    return (1.0 + series).rolling(window).apply(np.prod, raw=True) - 1.0
+
+
+def _forward_cum_return(series: pd.Series, horizon: int) -> pd.Series:
+    """Compute forward compounded return over months t+1 .. t+horizon."""
+    return (1.0 + series).rolling(horizon).apply(np.prod, raw=True).shift(-horizon) - 1.0
+
+
+def assign_return_bucket(returns: pd.Series) -> pd.Series:
+    """Map continuous returns (decimal) to discrete buckets {-6, -3, 0, +3, +6} (%).
+
+    Uses symmetric nearest-centroid boundaries around (-6%, -3%, 0%, +3%, +6%):
+      -6 : r < -4.5%
+      -3 : -4.5% <= r < -1.5%
+       0 : -1.5% <= r < +1.5%
+      +3 : +1.5% <= r < +4.5%
+      +6 : r >= +4.5%
+    """
+    pct = returns.astype(float) * 100.0
+    conditions = [
+        pct < -4.5,
+        (pct >= -4.5) & (pct < -1.5),
+        (pct >= -1.5) & (pct < 1.5),
+        (pct >= 1.5) & (pct < 4.5),
+        pct >= 4.5,
+    ]
+    buckets = np.select(conditions, RETURN_BUCKETS, default=0)
+    return pd.Series(buckets, index=returns.index, dtype=int)
+
+
+def load_monthly_factor_dataset(
+    case_study_source: Union[str, Path, BinaryIO] = "Case Study.xlsx",
+    etf_returns_source: Union[str, Path, BinaryIO] = "etf_monthly_and_yearly_total_returns.xlsx",
+) -> MonthlyFactorDataset:
+    """Load and align monthly CAD/Local asset returns, USD/CAD FX, funding, and portfolio mixes."""
+    weights_df = load_asset_mix_weights(case_study_source)
+    ref_df = pd.read_excel(case_study_source, sheet_name="Reference Index and Funding")
+    mo_cad = pd.read_excel(etf_returns_source, sheet_name="Monthly_Returns_CAD")
+    mo_loc = pd.read_excel(etf_returns_source, sheet_name="Monthly_Returns_Local")
+    mo_fx = pd.read_excel(etf_returns_source, sheet_name="Monthly_FX_USDCAD")
+
+    mo_cad["Date"] = pd.to_datetime(mo_cad["Date"])
+    mo_loc["Date"] = pd.to_datetime(mo_loc["Date"])
+    mo_fx["Date"] = pd.to_datetime(mo_fx["Date"])
+
+    mo_cad = mo_cad.sort_values("Date").reset_index(drop=True)
+    mo_loc = mo_loc.sort_values("Date").reset_index(drop=True)
+    mo_fx = mo_fx.sort_values("Date").reset_index(drop=True)
+
+    df = mo_cad[["Date"]].copy()
+    df["Year_Int"] = df["Date"].dt.year
+
+    ref_df["Year_Int"] = ref_df["Year"].astype(str).str.extract(r"(\d{4})")[0].astype(int)
+    fund_map = dict(zip(ref_df["Year_Int"], ref_df["Funding rate (+30bp)"].astype(float)))
+    df["Funding_Rate_Annual"] = df["Year_Int"].map(fund_map).ffill().bfill()
+    df[FUNDING_COL] = (1.0 + df["Funding_Rate_Annual"]) ** (1.0 / 12.0) - 1.0
+
+    # Align monthly CAD and Local returns by Date
+    cad_indexed = mo_cad.set_index("Date")
+    loc_indexed = mo_loc.set_index("Date")
+    for asset, etf in ASSET_TO_ETF_MAP.items():
+        df[asset] = df["Date"].map(cad_indexed[etf].astype(float))
+        df[f"{asset}_Local"] = df["Date"].map(loc_indexed[ASSET_TO_ETF_LOCAL_MAP[asset]].astype(float))
+
+    # Construct monthly portfolio mixes (CAD & Local)
+    mix_names = weights_df.index.tolist()
+    for mix in mix_names:
+        w = weights_df.loc[mix]
+        df[mix] = sum(df[asset] * float(w[asset]) for asset in weights_df.columns)
+        df[f"{mix}_Local"] = (
+            sum(df[f"{asset}_Local"] * float(w[asset]) for asset in INVESTABLE_ASSETS)
+            + float(w[FUNDING_COL]) * df[FUNDING_COL]
+        )
+
+    # Monthly 70/30 Reference Proxy (CAD & Local)
+    df[REFERENCE_PROXY_COL] = 0.70 * df["Public Equities"] + 0.30 * df["Government Bond"]
+    df[f"{REFERENCE_PROXY_COL}_Local"] = (
+        0.70 * df["Public Equities_Local"] + 0.30 * df["Government Bond_Local"]
+    )
+
+    # Merge USD/CAD FX level and monthly return
+    fx_merged = df[["Date"]].merge(
+        mo_fx[["Date", "USDCAD_Rate", "USDCAD_Monthly_Return"]],
+        on="Date",
+        how="left",
+    )
+    df["USDCAD_Rate"] = fx_merged["USDCAD_Rate"].astype(float).values
+    df["USDCAD_Monthly_Return"] = fx_merged["USDCAD_Monthly_Return"].astype(float).values
+
+    target_options = mix_names + [REFERENCE_PROXY_COL] + INVESTABLE_ASSETS
+
+    return MonthlyFactorDataset(
+        monthly_df=df,
+        weights_df=weights_df,
+        mix_names=mix_names,
+        target_options=target_options,
+        min_date=pd.Timestamp(df["Date"].min()),
+        max_date=pd.Timestamp(df["Date"].max()),
+    )
+
+
+def build_factor_matrix(
+    monthly_df: pd.DataFrame,
+    target_col: str,
+) -> pd.DataFrame:
+    """Compute point-in-time FX, Momentum, Volatility, Drawdown, and Macro/Cross-Asset factors."""
+    r = monthly_df[target_col].astype(float)
+    r_loc = monthly_df[f"{target_col}_Local"].astype(float)
+    fx_r = monthly_df["USDCAD_Monthly_Return"].astype(float)
+    fx_lvl = monthly_df["USDCAD_Rate"].astype(float)
+    eq_r = monthly_df["Public Equities"].astype(float)
+    bd_r = monthly_df["Government Bond"].astype(float)
+    cm_r = monthly_df["Commodity"].astype(float)
+    mkt_r = monthly_df[REFERENCE_PROXY_COL].astype(float)
+
+    wealth = (1.0 + r).cumprod()
+    rolling_peak_12m = wealth.rolling(12, min_periods=6).max()
+
+    feat = pd.DataFrame({"Date": monthly_df["Date"]})
+
+    # 1. FX Factors
+    feat["FX_1M_Ret"] = fx_r
+    feat["FX_3M_Mom"] = _rolling_cum_return(fx_r, 3)
+    feat["FX_6M_Mom"] = _rolling_cum_return(fx_r, 6)
+    feat["FX_Vol_6M"] = fx_r.rolling(6).std(ddof=1) * np.sqrt(12.0)
+    fx_mean_12 = fx_lvl.rolling(12).mean()
+    fx_std_12 = fx_lvl.rolling(12).std(ddof=1)
+    feat["FX_ZScore_12M"] = (fx_lvl - fx_mean_12) / fx_std_12.replace(0.0, np.nan)
+    feat["Target_FX_Impact_3M"] = _rolling_cum_return(r, 3) - _rolling_cum_return(r_loc, 3)
+
+    # 2. Momentum Factors
+    feat["Target_Mom_1M"] = r
+    feat["Target_Mom_3M"] = _rolling_cum_return(r, 3)
+    feat["Target_Mom_6M"] = _rolling_cum_return(r, 6)
+    feat["Target_Mom_12M"] = _rolling_cum_return(r, 12)
+    feat["Target_Mom_12_1"] = _rolling_cum_return(r.shift(1), 11)
+    feat["Equity_Mom_3M"] = _rolling_cum_return(eq_r, 3)
+    feat["Equity_Mom_6M"] = _rolling_cum_return(eq_r, 6)
+    feat["Bond_Mom_3M"] = _rolling_cum_return(bd_r, 3)
+    feat["Commodity_Mom_3M"] = _rolling_cum_return(cm_r, 3)
+
+    # 3. Volatility, Drawdown & Macro / Cross-Asset Factors
+    feat["Target_Vol_3M"] = r.rolling(3).std(ddof=1) * np.sqrt(12.0)
+    feat["Target_Vol_6M"] = r.rolling(6).std(ddof=1) * np.sqrt(12.0)
+    feat["Mkt_Vol_6M"] = mkt_r.rolling(6).std(ddof=1) * np.sqrt(12.0)
+    feat["Target_Drawdown_12M"] = wealth / rolling_peak_12m - 1.0
+    feat["Eq_Bond_Spread_3M"] = feat["Equity_Mom_3M"] - feat["Bond_Mom_3M"]
+    feat["Comm_Bond_Spread_3M"] = feat["Commodity_Mom_3M"] - feat["Bond_Mom_3M"]
+    feat["Eq_Bond_Corr_6M"] = eq_r.rolling(6).corr(bd_r)
+    feat["Funding_Rate_Level"] = monthly_df["Funding_Rate_Annual"].astype(float)
+
+    return feat
+
+
+def _format_feature_value(feat_name: str, val: float) -> str:
+    """Format a factor value cleanly for human-readable tree rules & hover cards."""
+    if feat_name in NON_PCT_FEATURES:
+        return f"{val:+.2f}"
+    return f"{val:+.2%}"
+
+
+def _extract_tree_nodes(
+    model: DecisionTreeClassifier,
+    feature_names: List[str],
+    active_node_ids: Optional[List[int]] = None,
+) -> pd.DataFrame:
+    """Extract a structured node table with non-overlapping (x, y) layout coordinates for Plotly."""
+    tree = model.tree_
+    classes = [int(c) for c in model.classes_]
+    active_set = set(active_node_ids or [])
+
+    # Compute leaf-balanced x positions via post-order traversal
+    x_pos: Dict[int, float] = {}
+    depth_map: Dict[int, int] = {}
+    parent_map: Dict[int, Optional[int]] = {0: None}
+    branch_dir: Dict[int, str] = {0: "Root"}
+    leaf_counter = [0]
+
+    def _dfs(node_id: int, depth: int) -> float:
+        depth_map[node_id] = depth
+        left = int(tree.children_left[node_id])
+        right = int(tree.children_right[node_id])
+        if left == right:  # leaf
+            x = float(leaf_counter[0])
+            leaf_counter[0] += 1
+            x_pos[node_id] = x
+            return x
+        parent_map[left] = node_id
+        parent_map[right] = node_id
+        branch_dir[left] = "≤"
+        branch_dir[right] = ">"
+        lx = _dfs(left, depth + 1)
+        rx = _dfs(right, depth + 1)
+        x = 0.5 * (lx + rx)
+        x_pos[node_id] = x
+        return x
+
+    _dfs(0, 0)
+
+    rows: List[Dict[str, Any]] = []
+    for nid in range(tree.node_count):
+        left = int(tree.children_left[nid])
+        right = int(tree.children_right[nid])
+        is_leaf = left == right
+        counts = tree.value[nid][0]
+        total_w = float(counts.sum())
+        probs_map = {b: 0.0 for b in RETURN_BUCKETS}
+        if total_w > 0:
+            for cls_val, cnt in zip(classes, counts):
+                probs_map[int(cls_val)] = float(cnt / total_w)
+
+        dom_bucket = max(probs_map.items(), key=lambda kv: kv[1])[0]
+        dom_conf = probs_map[dom_bucket]
+        exp_ret = sum(b * p for b, p in probs_map.items())
+
+        if not is_leaf:
+            feat_idx = int(tree.feature[nid])
+            feat_name = feature_names[feat_idx]
+            thresh = float(tree.threshold[nid])
+            short_feat = FEATURE_DISPLAY_NAMES.get(feat_name, feat_name)
+            split_label = f"{short_feat}<br>≤ {_format_feature_value(feat_name, thresh)}"
+            rule_text = f"{short_feat} ≤ {_format_feature_value(feat_name, thresh)}"
+        else:
+            feat_name = "Leaf"
+            thresh = np.nan
+            split_label = f"<b>{BUCKET_SHORT_LABELS[dom_bucket]}</b><br>n={int(tree.n_node_samples[nid])} ({dom_conf:.0%})"
+            rule_text = f"Leaf Prediction: {BUCKET_SHORT_LABELS[dom_bucket]}"
+
+        prob_summary = " | ".join(
+            f"{BUCKET_SHORT_LABELS[b]}: {probs_map[b]:.0%}" for b in RETURN_BUCKETS
+        )
+
+        rows.append(
+            {
+                "node_id": nid,
+                "parent_id": parent_map.get(nid),
+                "branch": branch_dir.get(nid, ""),
+                "depth": depth_map[nid],
+                "x": x_pos[nid],
+                "y": -float(depth_map[nid]),
+                "is_leaf": is_leaf,
+                "is_active": nid in active_set,
+                "feature": feat_name,
+                "threshold": thresh,
+                "n_samples": int(tree.n_node_samples[nid]),
+                "impurity": float(tree.impurity[nid]),
+                "dom_bucket": int(dom_bucket),
+                "dom_conf": float(dom_conf),
+                "expected_return_pct": float(exp_ret),
+                "node_label": split_label,
+                "rule_text": rule_text,
+                "prob_summary": prob_summary,
+            }
+        )
+
+    return pd.DataFrame(rows)
+
+
+def _trace_decision_path(
+    model: DecisionTreeClassifier,
+    x_row: pd.DataFrame,
+    feature_names: List[str],
+) -> Tuple[List[int], List[str]]:
+    """Trace human-readable step-by-step decision rules for a single observation."""
+    tree = model.tree_
+    node_indicator = model.decision_path(x_row)
+    node_ids = node_indicator.indices.tolist()
+    steps: List[str] = []
+
+    for idx, nid in enumerate(node_ids):
+        if tree.children_left[nid] == tree.children_right[nid]:
+            counts = tree.value[nid][0]
+            probs = counts / counts.sum() if counts.sum() > 0 else counts
+            best_idx = int(np.argmax(probs))
+            pred_b = int(model.classes_[best_idx])
+            steps.append(
+                f"Leaf #{nid} (n={int(tree.n_node_samples[nid])}): Predict **{BUCKET_SHORT_LABELS[pred_b]}** "
+                f"(confidence {probs[best_idx]:.1%})"
+            )
+        else:
+            feat_idx = int(tree.feature[nid])
+            feat_name = feature_names[feat_idx]
+            disp_name = FEATURE_DISPLAY_NAMES.get(feat_name, feat_name)
+            thresh = float(tree.threshold[nid])
+            val = float(x_row[feat_name].iloc[0])
+            op = "≤" if val <= thresh else ">"
+            steps.append(
+                f"Step {idx + 1}: **{disp_name}** = `{_format_feature_value(feat_name, val)}` "
+                f"{op} `{_format_feature_value(feat_name, thresh)}`"
+            )
+
+    return node_ids, steps
+
+
+def run_decision_tree_for_horizon(
+    monthly_dataset: MonthlyFactorDataset,
+    target_name: str,
+    horizon_months: int,
+    lookback_start: Union[str, pd.Timestamp],
+    lookback_end: Union[str, pd.Timestamp],
+    selected_groups: Optional[List[str]] = None,
+    max_depth: int = 4,
+    min_samples_leaf: int = 6,
+    train_ratio: float = 0.75,
+    class_weight: Optional[str] = None,
+    random_state: int = 42,
+) -> DecisionTreeHorizonResult:
+    """Train, validate (purged chronological split), and forecast bucketed returns for one horizon."""
+    start_dt = pd.Timestamp(lookback_start)
+    end_dt = pd.Timestamp(lookback_end)
+    if start_dt >= end_dt:
+        raise ValueError("Lookback Start Date must be earlier than Lookback End Date.")
+
+    groups = selected_groups if selected_groups else list(FACTOR_GROUPS.keys())
+    feature_names: List[str] = []
+    for g in groups:
+        feature_names.extend(FACTOR_GROUPS.get(g, []))
+    if not feature_names:
+        raise ValueError("Select at least one factor group.")
+
+    df = monthly_dataset.monthly_df
+    feat_df = build_factor_matrix(df, target_name)
+
+    fwd_ret = _forward_cum_return(df[target_name].astype(float), horizon_months)
+    fwd_end_date = df["Date"].shift(-horizon_months)
+
+    work = feat_df[["Date"] + feature_names].copy()
+    work["Actual_Return"] = fwd_ret
+    work["Target_End_Date"] = fwd_end_date
+
+    # Strict no-leakage filtering:
+    # Features observed on Date >= start_dt, and forward target settles on or before end_dt
+    labeled = work.dropna(subset=feature_names + ["Actual_Return"]).copy()
+    labeled = labeled[
+        (labeled["Date"] >= start_dt) & (labeled["Target_End_Date"] <= end_dt)
+    ].reset_index(drop=True)
+
+    if len(labeled) < max(24, min_samples_leaf * 3):
+        raise ValueError(
+            f"Not enough settled observations ({len(labeled)}) in {start_dt.strftime('%Y-%m-%d')} to "
+            f"{end_dt.strftime('%Y-%m-%d')} for the {horizon_months}M horizon. "
+            "Please widen the Lookback Start/End Date window or reduce Min Samples per Leaf."
+        )
+
+    labeled["Actual_Bucket"] = assign_return_bucket(labeled["Actual_Return"])
+
+    # Purged chronological Train / Test split (eliminates multi-month overlap leakage)
+    split_idx = int(len(labeled) * train_ratio)
+    split_idx = max(min_samples_leaf * 2, min(split_idx, len(labeled) - 6))
+    first_test_dt = labeled.loc[split_idx, "Date"]
+
+    raw_train = labeled.iloc[:split_idx].copy()
+    train_df = raw_train[raw_train["Target_End_Date"] <= first_test_dt].copy()
+    n_purged = int(len(raw_train) - len(train_df))
+    test_df = labeled.iloc[split_idx:].copy()
+
+    if len(train_df) < max(12, min_samples_leaf * 2) or len(test_df) < 4:
+        raise ValueError(
+            f"Chronological split produced too few training ({len(train_df)}) or test ({len(test_df)}) "
+            f"months for the {horizon_months}M horizon. Please widen the lookback window."
+        )
+
+    # 1. Evaluation model fitted strictly on Train split
+    eval_model = DecisionTreeClassifier(
+        criterion="gini",
+        max_depth=max_depth,
+        min_samples_leaf=min_samples_leaf,
+        class_weight=class_weight,
+        random_state=random_state,
+    )
+    eval_model.fit(train_df[feature_names], train_df["Actual_Bucket"])
+
+    train_pred = eval_model.predict(train_df[feature_names])
+    test_pred = eval_model.predict(test_df[feature_names])
+    train_probs = eval_model.predict_proba(train_df[feature_names])
+    test_probs = eval_model.predict_proba(test_df[feature_names])
+
+    def _prob_df(prob_mat: np.ndarray, classes: np.ndarray) -> pd.DataFrame:
+        out = pd.DataFrame(0.0, index=range(len(prob_mat)), columns=[f"Prob_{b}" for b in RETURN_BUCKETS])
+        for col_i, cls_v in enumerate(classes):
+            out[f"Prob_{int(cls_v)}"] = prob_mat[:, col_i]
+        return out
+
+    eval_classes = eval_model.classes_
+    tr_p_df = _prob_df(train_probs, eval_classes)
+    te_p_df = _prob_df(test_probs, eval_classes)
+
+    train_out = train_df[["Date", "Target_End_Date", "Actual_Return", "Actual_Bucket"]].reset_index(drop=True)
+    train_out["Split"] = "Train"
+    train_out["Pred_Bucket"] = train_pred.astype(int)
+    train_out = pd.concat([train_out, tr_p_df], axis=1)
+
+    test_out = test_df[["Date", "Target_End_Date", "Actual_Return", "Actual_Bucket"]].reset_index(drop=True)
+    test_out["Split"] = "Test (OOS)"
+    test_out["Pred_Bucket"] = test_pred.astype(int)
+    test_out = pd.concat([test_out, te_p_df], axis=1)
+
+    predictions_df = pd.concat([train_out, test_out], ignore_index=True)
+    predictions_df["Expected_Bucket_Return_Pct"] = sum(
+        b * predictions_df[f"Prob_{b}"] for b in RETURN_BUCKETS
+    )
+    predictions_df["Exact_Match"] = predictions_df["Pred_Bucket"] == predictions_df["Actual_Bucket"]
+    predictions_df["Within_1_Bucket"] = (
+        np.abs(predictions_df["Pred_Bucket"] - predictions_df["Actual_Bucket"]) <= 3
+    )
+
+    # Metrics on OOS Test split
+    y_true = test_out["Actual_Bucket"].values
+    y_pred = test_out["Pred_Bucket"].values
+    train_acc = float(accuracy_score(train_out["Actual_Bucket"].values, train_out["Pred_Bucket"].values))
+    test_acc = float(accuracy_score(y_true, y_pred))
+
+    # Safe balanced accuracy (computed over classes present in y_true)
+    present_true = np.unique(y_true)
+    recalls = [
+        float(np.mean(y_pred[y_true == c] == c))
+        for c in present_true
+        if np.any(y_true == c)
+    ]
+    test_bal_acc = float(np.mean(recalls)) if recalls else float(balanced_accuracy_score(y_true, y_pred))
+    test_within_1 = float(np.mean(np.abs(y_pred - y_true) <= 3))
+    test_mae_pct = float(np.mean(np.abs(y_pred - test_out["Actual_Return"].values * 100.0)))
+
+    # Directional hit rate: non-negative actual return (>=0) vs non-negative predicted bucket (>=0)
+    actual_up = test_out["Actual_Return"].values >= 0.0
+    test_exp_ret = predictions_df.loc[predictions_df["Split"] == "Test (OOS)", "Expected_Bucket_Return_Pct"].values
+    pred_up = test_exp_ret >= 0.0
+    test_dir_acc = float(np.mean(actual_up == pred_up))
+
+    cm = confusion_matrix(y_true, y_pred, labels=RETURN_BUCKETS)
+    bucket_cols = [BUCKET_SHORT_LABELS[b] for b in RETURN_BUCKETS]
+    confusion_df = pd.DataFrame(cm, index=bucket_cols, columns=bucket_cols)
+    confusion_df.index.name = "Actual Bucket"
+    confusion_df.columns.name = "Predicted Bucket"
+
+    # 2. Full Lookback Model (all settled observations inside [start_dt, end_dt]) for Live Forecast as of end_dt
+    full_model = DecisionTreeClassifier(
+        criterion="gini",
+        max_depth=max_depth,
+        min_samples_leaf=min_samples_leaf,
+        class_weight=class_weight,
+        random_state=random_state,
+    )
+    full_model.fit(labeled[feature_names], labeled["Actual_Bucket"])
+
+    # Latest valid feature observation on or before lookback_end
+    valid_feat_rows = work.dropna(subset=feature_names)
+    valid_feat_rows = valid_feat_rows[valid_feat_rows["Date"] <= end_dt]
+    if valid_feat_rows.empty:
+        raise ValueError("No valid feature observation exists on or before Lookback End Date.")
+
+    latest_row = valid_feat_rows.iloc[-1:]
+    latest_asof_date = pd.Timestamp(latest_row["Date"].iloc[0])
+    latest_x = latest_row[feature_names]
+
+    raw_probs = full_model.predict_proba(latest_x)[0]
+    latest_class_probs: Dict[int, float] = {b: 0.0 for b in RETURN_BUCKETS}
+    for cls_val, p in zip(full_model.classes_, raw_probs):
+        latest_class_probs[int(cls_val)] = float(p)
+
+    latest_pred_bucket = int(full_model.predict(latest_x)[0])
+    latest_confidence = float(latest_class_probs[latest_pred_bucket])
+    latest_expected_return_pct = float(sum(b * p for b, p in latest_class_probs.items()))
+    latest_feature_values = {f: float(latest_x[f].iloc[0]) for f in feature_names}
+
+    active_node_ids, decision_path = _trace_decision_path(full_model, latest_x, feature_names)
+
+    # Check if actual post-lookback forward return already exists in dataset (historical backtest check)
+    post_ret_raw = latest_row["Actual_Return"].iloc[0]
+    if pd.notna(post_ret_raw):
+        post_actual_ret: Optional[float] = float(post_ret_raw)
+        post_actual_bucket: Optional[int] = int(assign_return_bucket(pd.Series([post_actual_ret])).iloc[0])
+    else:
+        post_actual_ret = None
+        post_actual_bucket = None
+
+    # Feature importance from full lookback model
+    fi_df = (
+        pd.DataFrame(
+            {
+                "Feature_Code": feature_names,
+                "Feature": [FEATURE_DISPLAY_NAMES.get(f, f) for f in feature_names],
+                "Factor_Group": [FEATURE_TO_GROUP.get(f, "Other") for f in feature_names],
+                "Importance": full_model.feature_importances_.astype(float),
+            }
+        )
+        .sort_values("Importance", ascending=False)
+        .reset_index(drop=True)
+    )
+    grp_imp_df = (
+        fi_df.groupby("Factor_Group", as_index=False)["Importance"]
+        .sum()
+        .sort_values("Importance", ascending=False)
+        .reset_index(drop=True)
+    )
+
+    pretty_names = [FEATURE_DISPLAY_NAMES.get(f, f) for f in feature_names]
+    rules_txt = export_text(full_model, feature_names=pretty_names, decimals=4)
+    tree_nodes_df = _extract_tree_nodes(full_model, feature_names, active_node_ids=active_node_ids)
+
+    return DecisionTreeHorizonResult(
+        horizon_months=horizon_months,
+        target_name=target_name,
+        lookback_start=start_dt,
+        lookback_end=end_dt,
+        effective_start=pd.Timestamp(labeled["Date"].min()),
+        effective_end=pd.Timestamp(labeled["Target_End_Date"].max()),
+        feature_names=feature_names,
+        eval_model=eval_model,
+        full_model=full_model,
+        train_start=pd.Timestamp(train_df["Date"].min()),
+        train_end=pd.Timestamp(train_df["Date"].max()),
+        test_start=pd.Timestamp(test_df["Date"].min()),
+        test_end=pd.Timestamp(test_df["Date"].max()),
+        n_train=len(train_df),
+        n_test=len(test_df),
+        n_purged=n_purged,
+        train_accuracy=train_acc,
+        test_accuracy=test_acc,
+        test_balanced_accuracy=test_bal_acc,
+        test_within_one_bucket_acc=test_within_1,
+        test_directional_acc=test_dir_acc,
+        test_mae_pct=test_mae_pct,
+        predictions_df=predictions_df,
+        confusion_df=confusion_df,
+        feature_importance_df=fi_df,
+        group_importance_df=grp_imp_df,
+        latest_asof_date=latest_asof_date,
+        latest_pred_bucket=latest_pred_bucket,
+        latest_expected_return_pct=latest_expected_return_pct,
+        latest_confidence=latest_confidence,
+        latest_class_probs=latest_class_probs,
+        latest_feature_values=latest_feature_values,
+        latest_decision_path=decision_path,
+        latest_active_node_ids=active_node_ids,
+        post_lookback_actual_return=post_actual_ret,
+        post_lookback_actual_bucket=post_actual_bucket,
+        tree_rules_text=rules_txt,
+        tree_nodes_df=tree_nodes_df,
+    )
+
+
+def run_decision_tree_suite(
+    monthly_dataset: MonthlyFactorDataset,
+    target_name: str,
+    lookback_start: Union[str, pd.Timestamp],
+    lookback_end: Union[str, pd.Timestamp],
+    selected_groups: Optional[List[str]] = None,
+    max_depth: int = 4,
+    min_samples_leaf: int = 6,
+    train_ratio: float = 0.75,
+    class_weight: Optional[str] = None,
+    random_state: int = 42,
+    horizons: List[int] = PREDICTION_HORIZONS,
+) -> DecisionTreeSuiteResult:
+    """Run Decision Tree return-bucket classification across 1M, 3M, and 6M horizons."""
+    groups = selected_groups if selected_groups else list(FACTOR_GROUPS.keys())
+    results: Dict[int, DecisionTreeHorizonResult] = {}
+    summary_rows: List[Dict[str, Any]] = []
+
+    for h in horizons:
+        res = run_decision_tree_for_horizon(
+            monthly_dataset=monthly_dataset,
+            target_name=target_name,
+            horizon_months=h,
+            lookback_start=lookback_start,
+            lookback_end=lookback_end,
+            selected_groups=groups,
+            max_depth=max_depth,
+            min_samples_leaf=min_samples_leaf,
+            train_ratio=train_ratio,
+            class_weight=class_weight,
+            random_state=random_state,
+        )
+        results[h] = res
+        top_feat = res.feature_importance_df.iloc[0]["Feature"] if not res.feature_importance_df.empty else "—"
+        summary_rows.append(
+            {
+                "Horizon": f"{h}-Month",
+                "Horizon_Months": h,
+                "As-Of Date": res.latest_asof_date.strftime("%Y-%m-%d"),
+                "Predicted Bucket": BUCKET_SHORT_LABELS[res.latest_pred_bucket],
+                "Predicted_Bucket_Int": res.latest_pred_bucket,
+                "Expected Return (Prob-Wt)": res.latest_expected_return_pct / 100.0,
+                "Top Bucket Confidence": res.latest_confidence,
+                "OOS Exact Accuracy": res.test_accuracy,
+                "OOS Within ±1 Bucket": res.test_within_one_bucket_acc,
+                "OOS Directional Hit Rate": res.test_directional_acc,
+                "OOS Balanced Accuracy": res.test_balanced_accuracy,
+                "OOS MAE (vs Actual)": res.test_mae_pct / 100.0,
+                "Train / Test Months": f"{res.n_train} / {res.n_test}",
+                "Top Driving Factor": top_feat,
+                "Realized Post-Lookback": (
+                    f"{res.post_lookback_actual_return:+.2%} ({BUCKET_SHORT_LABELS[res.post_lookback_actual_bucket]})"
+                    if res.post_lookback_actual_return is not None and res.post_lookback_actual_bucket is not None
+                    else "Live Forecast (Pending)"
+                ),
+            }
+        )
+
+    return DecisionTreeSuiteResult(
+        target_name=target_name,
+        lookback_start=pd.Timestamp(lookback_start),
+        lookback_end=pd.Timestamp(lookback_end),
+        selected_groups=groups,
+        results_by_horizon=results,
+        horizon_summary_df=pd.DataFrame(summary_rows),
+    )
+
+
+
+# ---------------------------------------------------------------------------
+# Medallion Architecture Excel Export Engine (Bronze / Silver / Gold)
+# ---------------------------------------------------------------------------
+MEDALLION_LAYER_STYLES: Dict[str, Dict[str, str]] = {
+    "Bronze": {
+        "tab_color": "B45309",
+        "header_fill": "7C2D12",
+        "zebra_fill": "FFF7ED",
+    },
+    "Silver": {
+        "tab_color": "64748B",
+        "header_fill": "334155",
+        "zebra_fill": "F8FAFC",
+    },
+    "Gold": {
+        "tab_color": "CA8A04",
+        "header_fill": "713F12",
+        "zebra_fill": "FEFCE8",
+    },
+}
+
+
+def _to_excel_bytes(source: Union[str, Path, BinaryIO]) -> bytes:
+    """Read an Excel source (path or uploaded stream) into reusable raw bytes."""
+    if isinstance(source, (str, Path)):
+        return Path(source).read_bytes()
+    if hasattr(source, "getvalue"):
+        return source.getvalue()
+    pos = source.tell() if hasattr(source, "tell") else None
+    if hasattr(source, "seek"):
+        source.seek(0)
+    data = source.read()
+    if pos is not None and hasattr(source, "seek"):
+        source.seek(pos)
+    return data
+
+
+def _make_medallion_sheet_name(
+    layer: str,
+    table_name: str,
+    existing_names: set[str],
+) -> str:
+    """Construct a valid <=31-character Excel tab name formatted as `<Layer> - <Table Name>`."""
+    invalid_chars = r'[]:*?/\\'
+    clean_table = "".join(" " if ch in invalid_chars else ch for ch in str(table_name)).strip()
+    prefix = f"{layer} - "
+    max_table_len = 31 - len(prefix)
+    base = f"{prefix}{clean_table[:max_table_len].rstrip()}"
+
+    candidate = base
+    suffix = 2
+    while candidate in existing_names:
+        tag = f" {suffix}"
+        candidate = f"{base[:31 - len(tag)].rstrip()}{tag}"
+        suffix += 1
+    existing_names.add(candidate)
+    return candidate
+
+
+def _infer_excel_number_format(
+    col_name: str,
+    series: pd.Series,
+    table_name: str,
+    layer: str,
+) -> Optional[str]:
+    """Infer an appropriate Excel number format string for a DataFrame column."""
+    if pd.api.types.is_datetime64_any_dtype(series):
+        return "yyyy-mm-dd"
+    if pd.api.types.is_bool_dtype(series):
+        return None
+    if not pd.api.types.is_numeric_dtype(series):
+        return None
+
+    c_low = str(col_name).lower()
+    t_low = str(table_name).lower()
+
+    # Prices & Wealth Curves -> currency
+    if "prices" in t_low or "wealth" in t_low or "($100)" in c_low:
+        return "$#,##0.00"
+
+    # Explicit integer / count / discrete bucket columns
+    int_keywords = (
+        "count", "months", "year_int", "node_id", "parent_id", "depth",
+        "n_samples", "rows", "columns", "bucket", "horizon_months",
+    )
+    if (
+        "confusion" in t_low
+        or any(k in c_low for k in int_keywords)
+        or (pd.api.types.is_integer_dtype(series) and "year" not in c_low)
+    ):
+        return "#,##0"
+    if c_low == "year":
+        return "0"
+
+    # Rates / FX spot / Ratios / Z-scores / Correlations / Tree coordinates
+    if "usdcad_rate" in c_low:
+        return "0.0000"
+    if any(
+        k in c_low
+        for k in (
+            "sharpe", "sortino", "calmar", "info ratio", "corr", "beta",
+            "zscore", "impurity", "threshold", "expected_bucket_return_pct",
+            "expected_return_pct",
+        )
+    ) or c_low in ("x", "y"):
+        return "0.00"
+    if "corr" in t_low:
+        return "0.00"
+
+    # Percentage-like financial & ML metric columns
+    pct_keywords = (
+        "return", "cagr", "vol", "drawdown", "alpha", "capture", "pct",
+        "rate", "weight", "contrib", "risk", "drag", "fx", "mom", "spread",
+        "prob_", "accuracy", "confidence", "hit", "mae", "importance",
+        "exposure", "tracking error", "arithmetic mean", "downside dev",
+        "local", "cad", "funding", "mix ", "70/30", "government bond",
+        "public equities", "commodity", "alternatives", "real estate",
+        "xgb.to", "acwi", "dbc", "igf", "psp", "qai", "rwo", "alt_ew",
+        "dom_conf",
+    )
+    if any(k in c_low for k in pct_keywords) or (
+        layer == "Bronze" and any(k in t_low for k in ("etf mo", "etf yr", "asset mix", "ref & funding"))
+    ):
+        return "0.00%"
+
+    return "0.00"
+
+
+def _clean_cell_value(val: Any) -> Any:
+    """Convert pandas/numpy values into openpyxl-safe native Python scalars."""
+    if val is None:
+        return None
+    if isinstance(val, (pd.Timestamp,)):
+        return val.to_pydatetime()
+    if isinstance(val, (np.floating, float)):
+        if np.isnan(val) or np.isinf(val):
+            return None
+        return float(val)
+    if isinstance(val, (np.integer,)):
+        return int(val)
+    if isinstance(val, (np.bool_,)):
+        return bool(val)
+    if isinstance(val, str):
+        # Strip simple HTML formatting tags used in Plotly annotations
+        cleaned = val.replace("<br>", " | ").replace("<b>", "").replace("</b>", "")
+        return cleaned
+    try:
+        if pd.isna(val):
+            return None
+    except (TypeError, ValueError):
+        pass
+    return val
+
+
+def _write_styled_sheet(
+    wb: Any,
+    sheet_name: str,
+    df: pd.DataFrame,
+    layer: str,
+    table_name: str,
+) -> None:
+    """Write a DataFrame to an openpyxl worksheet with professional medallion styling."""
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    from openpyxl.utils import get_column_letter
+
+    style = MEDALLION_LAYER_STYLES.get(layer, MEDALLION_LAYER_STYLES["Silver"])
+    ws = wb.create_sheet(title=sheet_name)
+    ws.sheet_properties.tabColor = style["tab_color"]
+
+    header_fill = PatternFill(start_color=style["header_fill"], end_color=style["header_fill"], fill_type="solid")
+    zebra_fill = PatternFill(start_color=style["zebra_fill"], end_color=style["zebra_fill"], fill_type="solid")
+    header_font = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
+    body_font = Font(name="Calibri", size=10, color="0F172A")
+    thin_side = Side(border_style="thin", color="E2E8F0")
+    header_bottom = Side(border_style="medium", color=style["tab_color"])
+    body_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+    header_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=header_bottom)
+    align_header = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    align_right = Alignment(horizontal="right", vertical="center")
+    align_center = Alignment(horizontal="center", vertical="center")
+    align_left = Alignment(horizontal="left", vertical="center")
+
+    cols = [str(c) for c in df.columns]
+    col_formats = [
+        _infer_excel_number_format(c, df.iloc[:, i], table_name=table_name, layer=layer)
+        for i, c in enumerate(cols)
+    ]
+
+    # Header row
+    ws.row_dimensions[1].height = 24
+    max_widths = [len(c) for c in cols]
+    for c_idx, col_label in enumerate(cols, start=1):
+        cell = ws.cell(row=1, column=c_idx, value=col_label)
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.border = header_border
+        cell.alignment = align_header
+
+    # Data rows
+    for r_idx, row_vals in enumerate(df.itertuples(index=False, name=None), start=2):
+        is_zebra = (r_idx % 2 == 1)
+        for c_idx, raw_val in enumerate(row_vals, start=1):
+            val = _clean_cell_value(raw_val)
+            cell = ws.cell(row=r_idx, column=c_idx, value=val)
+            cell.font = body_font
+            cell.border = body_border
+            if is_zebra:
+                cell.fill = zebra_fill
+
+            num_fmt = col_formats[c_idx - 1]
+            if num_fmt and val is not None:
+                cell.number_format = num_fmt
+
+            if isinstance(val, (int, float)):
+                cell.alignment = align_right
+            elif isinstance(val, (pd.Timestamp,)) or hasattr(val, "strftime"):
+                cell.alignment = align_center
+            else:
+                cell.alignment = align_left
+
+            disp_len = len(str(val)) if val is not None else 0
+            if hasattr(val, "strftime"):
+                disp_len = 12
+            elif isinstance(val, float):
+                disp_len = 11
+            if disp_len > max_widths[c_idx - 1]:
+                max_widths[c_idx - 1] = disp_len
+
+    # Freeze header, enable auto-filter, and fit column widths
+    ws.freeze_panes = "A2"
+    if len(cols) > 0:
+        last_col_letter = get_column_letter(len(cols))
+        last_row = max(1, len(df) + 1)
+        ws.auto_filter.ref = f"A1:{last_col_letter}{last_row}"
+        for c_idx, width in enumerate(max_widths, start=1):
+            ws.column_dimensions[get_column_letter(c_idx)].width = min(42, max(11, width + 4))
+
+
+def collect_medallion_tables(
+    case_study_source: Union[str, Path, BinaryIO] = "Case Study.xlsx",
+    etf_returns_source: Union[str, Path, BinaryIO] = "etf_monthly_and_yearly_total_returns.xlsx",
+    include_ytd: bool = False,
+    prorate_ytd_funding: bool = False,
+    p2_target_name: str = "Mix 1",
+    p2_lookback_start: Union[str, pd.Timestamp] = "2010-01-31",
+    p2_lookback_end: Union[str, pd.Timestamp] = "2026-09-30",
+    p2_selected_groups: Optional[List[str]] = None,
+    p2_max_depth: int = 4,
+    p2_min_samples_leaf: int = 6,
+    p2_train_ratio: float = 0.75,
+    p2_class_weight: Optional[str] = None,
+) -> Tuple[List[Tuple[str, str, str, pd.DataFrame]], Dict[str, Any]]:
+    """Assemble all Bronze (raw), Silver (cleaned/feature), and Gold (analytics/ML) tables."""
+    import io
+
+    case_bytes = _to_excel_bytes(case_study_source)
+    etf_bytes = _to_excel_bytes(etf_returns_source)
+
+    tables: List[Tuple[str, str, str, pd.DataFrame]] = []
+
+    # =======================================================================
+    # 1. BRONZE LAYER — Raw Source Sheets (Exact Ingested Fidelity)
+    # =======================================================================
+    bronze_case_map = [
+        ("Asset Mix", "Asset Mix", "Raw Asset Mix allocation sheet from Case Study.xlsx"),
+        ("Reference Index and Funding", "Ref & Funding", "Raw Reference Index and Funding rate sheet from Case Study.xlsx"),
+    ]
+    case_xls = pd.ExcelFile(io.BytesIO(case_bytes))
+    for sheet_in, tbl_name, desc in bronze_case_map:
+        if sheet_in in case_xls.sheet_names:
+            raw_df = case_xls.parse(sheet_name=sheet_in)
+            tables.append(("Bronze", tbl_name, desc, raw_df))
+
+    bronze_etf_map = [
+        ("Monthly_Returns_CAD", "ETF Mo CAD", "Raw monthly CAD total returns for underlying ETFs"),
+        ("Yearly_Returns_CAD", "ETF Yr CAD", "Raw yearly CAD total returns & USD/CAD FX return"),
+        ("Monthly_Returns_Local", "ETF Mo Local", "Raw monthly Local-currency total returns for underlying ETFs"),
+        ("Yearly_Returns_Local", "ETF Yr Local", "Raw yearly Local-currency total returns for underlying ETFs"),
+        ("Monthly_Prices_CAD", "ETF Prices CAD", "Raw monthly CAD total-return price series for ETFs"),
+        ("Monthly_FX_USDCAD", "FX USDCAD", "Raw monthly USD/CAD spot rates and FX returns"),
+        ("Summary_and_Data_Quality", "Data Quality", "Raw ETF coverage and data quality summary table"),
+    ]
+    etf_xls = pd.ExcelFile(io.BytesIO(etf_bytes))
+    for sheet_in, tbl_name, desc in bronze_etf_map:
+        if sheet_in in etf_xls.sheet_names:
+            raw_df = etf_xls.parse(sheet_name=sheet_in)
+            tables.append(("Bronze", tbl_name, desc, raw_df))
+
+    # =======================================================================
+    # 2. SILVER LAYER — Cleaned, Aligned & Feature-Engineered Datasets
+    # =======================================================================
+    p1_ds = load_and_prepare_data(
+        case_study_source=io.BytesIO(case_bytes),
+        etf_returns_source=io.BytesIO(etf_bytes),
+        include_ytd=include_ytd,
+        prorate_ytd_funding=prorate_ytd_funding,
+    )
+    p1_wealth, p1_dd = compute_wealth_and_drawdowns(p1_ds.yearly_df, p1_ds.all_portfolios)
+    p1_active = compute_active_returns(p1_ds.yearly_df, p1_ds.mix_names)
+    p1_drag = compute_funding_drag(p1_ds.yearly_df, p1_ds.weights_df)
+    p1_fx = compute_fx_contribution(
+        p1_ds.yearly_df,
+        p1_ds.weights_df,
+        etf_returns_source=io.BytesIO(etf_bytes),
+        include_ytd=include_ytd,
+        n_years_cagr=p1_ds.n_years_cagr,
+    )
+    p1_vol = load_within_year_realized_vol(
+        etf_returns_source=io.BytesIO(etf_bytes),
+        include_ytd=include_ytd,
+    )
+    p1_reg = compute_economic_and_vol_regimes(p1_ds.yearly_df, p1_vol, p1_ds.all_portfolios)
+
+    weights_clean = p1_ds.weights_df.copy()
+    weights_clean["Gross Exposure"] = weights_clean.drop(columns=[FUNDING_COL], errors="ignore").sum(axis=1)
+    weights_clean = weights_clean.reset_index()
+
+    p2_mo = load_monthly_factor_dataset(
+        case_study_source=io.BytesIO(case_bytes),
+        etf_returns_source=io.BytesIO(etf_bytes),
+    )
+
+    effective_target = p2_target_name if p2_target_name in p2_mo.target_options else p2_mo.target_options[0]
+    p2_fallback_note = ""
+    try:
+        p2_suite = run_decision_tree_suite(
+            monthly_dataset=p2_mo,
+            target_name=effective_target,
+            lookback_start=p2_lookback_start,
+            lookback_end=p2_lookback_end,
+            selected_groups=p2_selected_groups,
+            max_depth=p2_max_depth,
+            min_samples_leaf=p2_min_samples_leaf,
+            train_ratio=p2_train_ratio,
+            class_weight=p2_class_weight,
+        )
+    except ValueError as err:
+        p2_fallback_note = f"Fallback to full default lookback ({err})"
+        p2_suite = run_decision_tree_suite(
+            monthly_dataset=p2_mo,
+            target_name=effective_target,
+            lookback_start="2010-01-31",
+            lookback_end=p2_mo.max_date,
+            selected_groups=list(FACTOR_GROUPS.keys()),
+            max_depth=4,
+            min_samples_leaf=6,
+            train_ratio=0.75,
+            class_weight=None,
+        )
+
+    # Point-in-time ML feature matrix enriched with 1M / 3M / 6M forward returns & buckets
+    ml_factors_df = build_factor_matrix(p2_mo.monthly_df, effective_target).copy()
+    target_series = p2_mo.monthly_df[effective_target].astype(float)
+    for h in PREDICTION_HORIZONS:
+        fwd = _forward_cum_return(target_series, h)
+        ml_factors_df[f"Fwd_{h}M_Return"] = fwd
+        ml_factors_df[f"Fwd_{h}M_Bucket"] = np.where(fwd.notna(), assign_return_bucket(fwd.fillna(0.0)), np.nan)
+
+    tables.extend(
+        [
+            ("Silver", "Mix Weights", "Cleaned portfolio allocation weights and gross exposure", weights_clean),
+            ("Silver", "Yearly Returns", "Aligned yearly CAD returns, funding, RF proxy, mixes & 70/30 reference", p1_ds.yearly_df.copy()),
+            ("Silver", "Wealth Curves", "Cumulative growth of $100 CAD (yearly rebalanced)", p1_wealth),
+            ("Silver", "Drawdowns", "Yearly peak-to-trough drawdown series (%)", p1_dd),
+            ("Silver", "Active Returns", "Annual active returns (Mix minus 70/30 Reference)", p1_active),
+            ("Silver", "Funding Drag", "Explicit annual leverage funding cost drag & funding rate", p1_drag),
+            ("Silver", "Yearly FX", "Yearly Local vs. CAD vs. FX return decomposition per mix", p1_fx.yearly_fx_df),
+            ("Silver", "Regime Years", "Yearly returns enriched with Realized Vol, Economic Regime & Vol Regime", p1_reg.yearly_classified_df),
+            ("Silver", "Monthly Returns", "Aligned monthly CAD/Local asset returns, FX, funding & monthly portfolio mixes", p2_mo.monthly_df.copy()),
+            ("Silver", "ML Factors", f"Point-in-time FX, Momentum & Macro factors + 1M/3M/6M forward targets ({effective_target})", ml_factors_df),
+        ]
+    )
+
+    # =======================================================================
+    # 3. GOLD LAYER — Executive Analytics, KPIs & Decision Tree Outputs
+    # =======================================================================
+    p1_summary = compute_summary_metrics(p1_ds.yearly_df, p1_ds.all_portfolios, p1_ds.n_years_cagr).reset_index()
+    p1_attrib = compute_attribution(p1_ds.yearly_df, p1_ds.weights_df)
+    p1_asset_stats, p1_corr = compute_asset_class_stats(p1_ds.yearly_df, p1_ds.n_years_cagr)
+    p1_asset_stats = p1_asset_stats.reset_index()
+    p1_corr = p1_corr.reset_index().rename(columns={"index": "Asset Class"})
+    p1_fx_summary = p1_fx.summary_df.reset_index()
+
+    # Combine multi-horizon Decision Tree diagnostics cleanly with Horizon column
+    fi_frames: List[pd.DataFrame] = []
+    cm_frames: List[pd.DataFrame] = []
+    node_frames: List[pd.DataFrame] = []
+    for h in PREDICTION_HORIZONS:
+        h_res = p2_suite.results_by_horizon[h]
+
+        fi_part = h_res.feature_importance_df.copy()
+        fi_part.insert(0, "Horizon", f"{h}-Month")
+        fi_frames.append(fi_part)
+
+        cm_part = h_res.confusion_df.reset_index().copy()
+        cm_part.insert(0, "Horizon", f"{h}-Month")
+        cm_frames.append(cm_part)
+
+        node_part = h_res.tree_nodes_df.copy()
+        node_part.insert(0, "Horizon", f"{h}-Month")
+        node_frames.append(node_part)
+
+    dt_feat_imp_all = pd.concat(fi_frames, ignore_index=True)
+    dt_confusion_all = pd.concat(cm_frames, ignore_index=True)
+    dt_nodes_all = pd.concat(node_frames, ignore_index=True)
+
+    tables.extend(
+        [
+            ("Gold", "Perf Summary", "Page 1 complete historical performance, risk & benchmark metrics", p1_summary),
+            ("Gold", "Attribution", "Return contribution and Euler risk contribution per mix & asset class", p1_attrib),
+            ("Gold", "Asset Stats", "Underlying asset class risk-return summary statistics", p1_asset_stats),
+            ("Gold", "Asset Corr", "Underlying asset class yearly return correlation matrix", p1_corr),
+            ("Gold", "FX Summary", "Unhedged USD/CAD FX CAGR contribution & volatility impact summary", p1_fx_summary),
+            ("Gold", "Econ Regimes", "4-Quadrant Economic Regime (Growth x Inflation) performance summary", p1_reg.econ_summary_df),
+            ("Gold", "Vol Regimes", "High vs. Low Realized Volatility Regime performance summary", p1_reg.vol_summary_df),
+            ("Gold", "DT Summary", f"Page 2 Decision Tree 1M/3M/6M forecast & OOS validation summary ({effective_target})", p2_suite.horizon_summary_df),
+            ("Gold", "DT Preds 1M", f"Page 2 Decision Tree 1-Month historical predictions & probabilities ({effective_target})", p2_suite.results_by_horizon[1].predictions_df),
+            ("Gold", "DT Preds 3M", f"Page 2 Decision Tree 3-Month historical predictions & probabilities ({effective_target})", p2_suite.results_by_horizon[3].predictions_df),
+            ("Gold", "DT Preds 6M", f"Page 2 Decision Tree 6-Month historical predictions & probabilities ({effective_target})", p2_suite.results_by_horizon[6].predictions_df),
+            ("Gold", "DT Feat Imp", f"Page 2 Decision Tree Gini feature importances across 1M, 3M & 6M ({effective_target})", dt_feat_imp_all),
+            ("Gold", "DT Confusion", f"Page 2 Out-of-Sample 5x5 confusion matrices across 1M, 3M & 6M ({effective_target})", dt_confusion_all),
+            ("Gold", "DT Tree Nodes", f"Page 2 Decision Tree split rules, leaf probabilities & active path ({effective_target})", dt_nodes_all),
+        ]
+    )
+
+    meta = {
+        "page1_window": "2009–2026 YTD (17.75 Yrs)" if include_ytd else "2009–2025 (17 Full Calendar Years)",
+        "prorate_ytd_funding": prorate_ytd_funding,
+        "page2_target": effective_target,
+        "page2_lookback_start": p2_suite.lookback_start.strftime("%Y-%m-%d"),
+        "page2_lookback_end": p2_suite.lookback_end.strftime("%Y-%m-%d"),
+        "page2_factor_groups": ", ".join(p2_suite.selected_groups),
+        "page2_max_depth": p2_max_depth,
+        "page2_min_samples_leaf": p2_min_samples_leaf,
+        "page2_train_ratio": p2_train_ratio,
+        "page2_class_weight": p2_class_weight or "uniform",
+        "page2_note": p2_fallback_note,
+    }
+    return tables, meta
+
+
+def build_medallion_excel_bytes(
+    case_study_source: Union[str, Path, BinaryIO] = "Case Study.xlsx",
+    etf_returns_source: Union[str, Path, BinaryIO] = "etf_monthly_and_yearly_total_returns.xlsx",
+    include_ytd: bool = False,
+    prorate_ytd_funding: bool = False,
+    p2_target_name: str = "Mix 1",
+    p2_lookback_start: Union[str, pd.Timestamp] = "2010-01-31",
+    p2_lookback_end: Union[str, pd.Timestamp] = "2026-09-30",
+    p2_selected_groups: Optional[List[str]] = None,
+    p2_max_depth: int = 4,
+    p2_min_samples_leaf: int = 6,
+    p2_train_ratio: float = 0.75,
+    p2_class_weight: Optional[str] = None,
+) -> bytes:
+    """Build a single styled Medallion-architecture Excel workbook (Bronze, Silver, Gold) in memory."""
+    import io
+    import openpyxl
+
+    tables, meta = collect_medallion_tables(
+        case_study_source=case_study_source,
+        etf_returns_source=etf_returns_source,
+        include_ytd=include_ytd,
+        prorate_ytd_funding=prorate_ytd_funding,
+        p2_target_name=p2_target_name,
+        p2_lookback_start=p2_lookback_start,
+        p2_lookback_end=p2_lookback_end,
+        p2_selected_groups=p2_selected_groups,
+        p2_max_depth=p2_max_depth,
+        p2_min_samples_leaf=p2_min_samples_leaf,
+        p2_train_ratio=p2_train_ratio,
+        p2_class_weight=p2_class_weight,
+    )
+
+    wb = openpyxl.Workbook()
+    # Remove default blank sheet
+    wb.remove(wb.active)
+
+    used_names: set[str] = set()
+    catalog_rows: List[Dict[str, Any]] = []
+    sheet_specs: List[Tuple[str, str, str, str, pd.DataFrame]] = []
+
+    for layer, tbl_name, desc, df in tables:
+        sheet_name = _make_medallion_sheet_name(layer, tbl_name, used_names)
+        sheet_specs.append((layer, sheet_name, tbl_name, desc, df))
+        catalog_rows.append(
+            {
+                "Layer": layer,
+                "Tab Name": sheet_name,
+                "Table Name": tbl_name,
+                "Rows": int(len(df)),
+                "Columns": int(len(df.columns)),
+                "Description": desc,
+            }
+        )
+
+    # Reserve and append the Gold Data Catalog tab
+    catalog_tab_name = _make_medallion_sheet_name("Gold", "Data Catalog", used_names)
+    catalog_rows.append(
+        {
+            "Layer": "Gold",
+            "Tab Name": catalog_tab_name,
+            "Table Name": "Data Catalog",
+            "Rows": len(catalog_rows) + 1,
+            "Columns": 6,
+            "Description": (
+                f"Medallion inventory | P1 Window: {meta['page1_window']} | "
+                f"P2 Target: {meta['page2_target']} ({meta['page2_lookback_start']} to {meta['page2_lookback_end']})"
+            ),
+        }
+    )
+    catalog_df = pd.DataFrame(catalog_rows)
+
+    # Write all Bronze -> Silver -> Gold tables in medallion order
+    for layer, sheet_name, tbl_name, _desc, df in sheet_specs:
+        _write_styled_sheet(wb, sheet_name, df, layer=layer, table_name=tbl_name)
+
+    _write_styled_sheet(wb, catalog_tab_name, catalog_df, layer="Gold", table_name="Data Catalog")
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    return buf.getvalue()
+
+
+def export_medallion_workbook(
+    output_path: Union[str, Path] = "asset_mix_medallion_export.xlsx",
+    **kwargs: Any,
+) -> Path:
+    """Write the complete Medallion-architecture Excel workbook to `output_path`."""
+    out = Path(output_path)
+    out.write_bytes(build_medallion_excel_bytes(**kwargs))
+    return out
+
+
 if __name__ == "__main__":
-    ds_yr = load_and_prepare_data(include_ytd=False)
-    print("=== PAGE 1 (YEARLY DATA: 2009–2025) ===")
-    m_yr = compute_summary_metrics(ds_yr.yearly_df, ds_yr.all_portfolios, ds_yr.n_years_cagr)
-    print(m_yr[["CAGR", "Volatility", "Sharpe Ratio", "Max Yearly Drawdown", "Active CAGR", "Tracking Error"]].to_string(float_format=lambda x: f"{x:.4f}"))
+    ds = load_and_prepare_data(include_ytd=False)
+    print("=== PAGE 1: PERFORMANCE & RISK SUMMARY (2009–2025, Yearly CAD) ===")
+    summary = compute_summary_metrics(ds.yearly_df, ds.all_portfolios, ds.n_years_cagr)
+    print(
+        summary[
+            ["CAGR", "Volatility", "Sharpe Ratio", "Sortino Ratio", "Max Yearly Drawdown", "Active CAGR", "Tracking Error"]
+        ].to_string(float_format=lambda x: f"{x:.4f}")
+    )
 
-    ds_mo = load_monthly_portfolio_data(include_ytd=True)
-    print(f"\n=== PAGE 2 (MONTHLY DATA: {ds_mo.n_months} Months, 5Y Student-t, Funding=3.03%) ===")
-    sim5 = run_monthly_forward_simulation(ds_mo.monthly_df, ds_mo.weights_df, horizon_years=5, funding_rate=0.0303)
-    print(sim5.summary_df[["P5 (Bear)", "P50 (Median)", "P95 (Bull)", "P5 MaxDD (Stress)", "Active P5", "Active Median", "Active P95", "Prob Beat 70/30"]].to_string(float_format=lambda x: f"{x:.2%}"))
-
-    print(f"\n=== PAGE 3 (MONTHLY ML ENGINE: {ds_mo.n_months} Months) ===")
-    reg = run_monthly_ml_regime_detection(ds_mo.monthly_df, ds_mo.mix_names)
-    anom = run_monthly_ml_anomaly_detection(ds_mo.monthly_df)
-    drv = run_monthly_ml_driver_signals(ds_mo.monthly_df, ds_mo.mix_names)
-    pca_out = run_monthly_ml_pca_factors(ds_mo.monthly_df, ds_mo.weights_df)
-    print(f"Latest ML Regime ({reg.latest_date.strftime('%Y-%m')}): {reg.latest_regime} ({reg.latest_confidence:.1%} conf)")
-    print(f"Anomaly Flagged Months: {anom.n_flagged}/{ds_mo.n_months} | Latest Score: {anom.latest_score:+.3f} (Flagged={anom.latest_flagged})")
-    print(f"Monthly PCA Variance Explained (3 factors): {pca_out.explained_variance.sum():.1%}")
+    print("\n=== PAGE 2: DECISION TREE BUCKET FORECASTS (1M / 3M / 6M, Lookback 2010-01-31 to 2026-09-30) ===")
+    mo_ds = load_monthly_factor_dataset()
+    for target in ["Mix 1", "Mix 2", "Mix 3", REFERENCE_PROXY_COL]:
+        suite = run_decision_tree_suite(
+            mo_ds,
+            target_name=target,
+            lookback_start="2010-01-31",
+            lookback_end="2026-09-30",
+        )
+        print(f"\n--- {target} ---")
+        cols = [
+            "Horizon",
+            "Predicted Bucket",
+            "Expected Return (Prob-Wt)",
+            "Top Bucket Confidence",
+            "OOS Exact Accuracy",
+            "OOS Within ±1 Bucket",
+            "OOS Directional Hit Rate",
+            "Top Driving Factor",
+        ]
+        print(suite.horizon_summary_df[cols].to_string(index=False))
