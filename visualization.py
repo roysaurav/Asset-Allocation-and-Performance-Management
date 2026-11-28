@@ -516,6 +516,87 @@ def make_vol_regime_bar_chart(
     return fig
 
 
+
+
+def make_fx_cagr_decomposition_chart(fx_out: calc.Page1FXOutput, selected_mixes: List[str]) -> go.Figure:
+    """Stacked bar chart decomposing Total CAD CAGR into Local Return CAGR + FX Contribution."""
+    sub = fx_out.summary_df.loc[selected_mixes]
+    x_labels = [
+        f"{m}<br>(USD Exp: {sub.loc[m, 'Unhedged USD Exposure']:.0%})"
+        for m in selected_mixes
+    ]
+    fig = go.Figure()
+    fig.add_trace(
+        go.Bar(
+            x=x_labels,
+            y=sub["Local Return CAGR"].values * 100.0,
+            name="Local Return CAGR",
+            marker_color="#3b82f6",
+            text=[f"{v:.2%}" for v in sub["Local Return CAGR"].values],
+            textposition="inside",
+            hovertemplate="<b>%{x}</b><br>Local CAGR: %{y:.2f}%<extra></extra>",
+        )
+    )
+    fig.add_trace(
+        go.Bar(
+            x=x_labels,
+            y=sub["FX CAGR Contribution"].values * 100.0,
+            name="FX Contribution (USD/CAD)",
+            marker_color="#10b981",
+            text=[f"{v:+.2%}" for v in sub["FX CAGR Contribution"].values],
+            textposition="outside",
+            hovertemplate="<b>%{x}</b><br>FX CAGR Contrib: %{y:+.2f}%<extra></extra>",
+        )
+    )
+    _apply_clean_layout(
+        fig,
+        title="Annualized Return Decomposition: Local Return vs. FX Contribution (CAGR)",
+        xaxis_title="Portfolio Mix (Unhedged USD Exposure)",
+        yaxis_title="Annualized Return (%)",
+        height=390,
+    )
+    fig.update_layout(barmode="relative")
+    fig.update_yaxes(ticksuffix="%")
+    return fig
+
+
+def make_yearly_fx_contribution_chart(fx_out: calc.Page1FXOutput, selected_mixes: List[str]) -> go.Figure:
+    """Yearly FX return contribution bars per mix overlaid with USD/CAD annual FX return."""
+    df = fx_out.yearly_fx_df
+    fig = go.Figure()
+    for m in selected_mixes:
+        fig.add_trace(
+            go.Bar(
+                x=df["Year"],
+                y=df[f"{m}_FX"] * 100.0,
+                name=f"{m} FX Contrib",
+                marker_color=PORTFOLIO_COLORS.get(m, "#334155"),
+                hovertemplate=f"<b>{m} FX Contrib</b><br>%{{x}}: %{{y:+.2f}}%<extra></extra>",
+            )
+        )
+    fig.add_trace(
+        go.Scatter(
+            x=df["Year"],
+            y=df["USDCAD_FX_Return"] * 100.0,
+            name="USD/CAD Annual Return",
+            mode="lines+markers",
+            line=dict(color="#0f172a", width=2.2, dash="dash"),
+            marker=dict(size=5),
+            hovertemplate="<b>USD/CAD FX</b><br>%{x}: %{y:+.2f}%<extra></extra>",
+        )
+    )
+    _apply_clean_layout(
+        fig,
+        title="Annual FX Contribution to Portfolio Returns (CAD − Local, %)",
+        xaxis_title="Calendar Year",
+        yaxis_title="FX Return Contribution (%)",
+        height=390,
+    )
+    fig.update_layout(barmode="group", hovermode="x unified")
+    fig.update_yaxes(ticksuffix="%")
+    return fig
+
+
 # ---------------------------------------------------------------------------
 # PAGE 2 CHARTS (MONTHLY DATA): Future Potential Gain/Loss Range Simulator
 # ---------------------------------------------------------------------------
@@ -1085,6 +1166,33 @@ def main() -> None:
             st.plotly_chart(make_correlation_heatmap(corr_df), use_container_width=True)
         with d2:
             st.plotly_chart(make_funding_drag_chart(drag_df, dataset.mix_names), use_container_width=True)
+
+        # Section: FX Contribution to Returns (CAD vs. Local)
+        st.divider()
+        st.subheader("FX Contribution to Returns (Unhedged USD/CAD Impact)")
+        if selected_mixes:
+            p1_fx = calc.compute_fx_contribution(
+                dataset.yearly_df,
+                dataset.weights_df,
+                etf_returns_source=etf_source,
+                include_ytd=include_ytd,
+                n_years_cagr=dataset.n_years_cagr,
+            )
+            fx1, fx2 = st.columns([1.0, 1.35])
+            with fx1:
+                st.plotly_chart(make_fx_cagr_decomposition_chart(p1_fx, selected_mixes), use_container_width=True)
+            with fx2:
+                st.plotly_chart(make_yearly_fx_contribution_chart(p1_fx, selected_mixes), use_container_width=True)
+
+            fx_disp = p1_fx.summary_df.loc[selected_mixes].copy()
+            fx_disp["Unhedged USD Exposure"] = fx_disp["Unhedged USD Exposure"].map("{:.0%}".format)
+            fx_disp["Total CAD CAGR"] = fx_disp["Total CAD CAGR"].map("{:.2%}".format)
+            fx_disp["Local Return CAGR"] = fx_disp["Local Return CAGR"].map("{:.2%}".format)
+            fx_disp["FX CAGR Contribution"] = fx_disp["FX CAGR Contribution"].map("{:+.2%}".format)
+            fx_disp["FX Mean Contrib (Arith)"] = fx_disp["FX Mean Contrib (Arith)"].map("{:+.2%}".format)
+            fx_disp["FX Annual Volatility"] = fx_disp["FX Annual Volatility"].map("{:.2%}".format)
+            fx_disp["Vol Impact (CAD − Local)"] = fx_disp["Vol Impact (CAD − Local)"].map("{:+.2%}".format)
+            st.dataframe(fx_disp, use_container_width=True)
 
         # Section: Economic Regimes (4 Quadrants) & Volatility Regimes (High / Low Vol)
         st.divider()

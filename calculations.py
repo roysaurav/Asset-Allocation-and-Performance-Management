@@ -1062,6 +1062,108 @@ def compute_economic_and_vol_regimes(
     )
 
 
+
+
+# ---------------------------------------------------------------------------
+# 1C. PAGE 1 FX ENGINE (YEARLY DATA): Local vs. FX Return Contribution (CAD)
+# ---------------------------------------------------------------------------
+ASSET_TO_ETF_LOCAL_MAP: Dict[str, str] = {
+    "Government Bond": "XGB.TO",
+    "Public Equities": "ACWI",
+    "Commodity": "DBC",
+    "Alternatives": "ALT_EW_Local",
+    "Real Estate": "RWO",
+}
+
+USD_ASSETS: List[str] = ["Public Equities", "Commodity", "Alternatives", "Real Estate"]
+
+
+@dataclass
+class Page1FXOutput:
+    """Container for Page 1 yearly FX return contribution analysis."""
+
+    yearly_fx_df: pd.DataFrame
+    summary_df: pd.DataFrame
+
+
+def compute_fx_contribution(
+    yearly_df: pd.DataFrame,
+    weights_df: pd.DataFrame,
+    etf_returns_source: Union[str, Path, BinaryIO] = "etf_monthly_and_yearly_total_returns.xlsx",
+    include_ytd: bool = False,
+    n_years_cagr: float = 17.0,
+) -> Page1FXOutput:
+    """Decompose each mix's yearly CAD return into Local Return + FX Contribution.
+
+    Exact additive yearly decomposition:
+        FX_Contribution_t = Total_CAD_Return_t - Local_Return_t
+    where Government Bond (XGB.TO) and CAD Funding have 0% FX impact.
+    """
+    etf_cad = pd.read_excel(etf_returns_source, sheet_name="Yearly_Returns_CAD")
+    etf_loc = pd.read_excel(etf_returns_source, sheet_name="Yearly_Returns_Local")
+
+    etf_cad["Year"] = etf_cad["Year"].astype(str).str.strip()
+    etf_loc["Year"] = etf_loc["Year"].astype(str).str.strip()
+
+    if not include_ytd:
+        mask = ~etf_cad["Year"].str.contains("YTD", case=False, na=False)
+        etf_cad = etf_cad.loc[mask].reset_index(drop=True)
+        etf_loc = etf_loc.loc[mask].reset_index(drop=True)
+
+    funding = yearly_df[FUNDING_COL].values
+    fx_series = etf_cad["USDCAD_FX_Return"].astype(float).values
+
+    yearly_data: Dict[str, Any] = {
+        "Year": yearly_df["Year"].values,
+        "USDCAD_FX_Return": fx_series,
+    }
+    summary_rows: List[Dict[str, Any]] = []
+
+    for mix in weights_df.index:
+        w = weights_df.loc[mix]
+        r_cad = yearly_df[mix].values.astype(float)
+        r_loc = (
+            sum(etf_loc[ASSET_TO_ETF_LOCAL_MAP[a]].astype(float).values * float(w[a]) for a in INVESTABLE_ASSETS)
+            + float(w[FUNDING_COL]) * funding
+        )
+        r_fx = r_cad - r_loc
+        usd_exp = float(sum(float(w[a]) for a in USD_ASSETS))
+
+        yearly_data[f"{mix}_CAD"] = r_cad
+        yearly_data[f"{mix}_Local"] = r_loc
+        yearly_data[f"{mix}_FX"] = r_fx
+
+        cagr_cad = float((1.0 + r_cad).prod() ** (1.0 / n_years_cagr) - 1.0)
+        cagr_loc = float((1.0 + r_loc).prod() ** (1.0 / n_years_cagr) - 1.0)
+        fx_cagr_contrib = cagr_cad - cagr_loc
+
+        vol_cad = float(pd.Series(r_cad).std(ddof=1))
+        vol_loc = float(pd.Series(r_loc).std(ddof=1))
+
+        best_idx = int(np.argmax(r_fx))
+        worst_idx = int(np.argmin(r_fx))
+
+        summary_rows.append(
+            {
+                "Portfolio": mix,
+                "Unhedged USD Exposure": usd_exp,
+                "Total CAD CAGR": cagr_cad,
+                "Local Return CAGR": cagr_loc,
+                "FX CAGR Contribution": fx_cagr_contrib,
+                "FX Mean Contrib (Arith)": float(r_fx.mean()),
+                "FX Annual Volatility": float(pd.Series(r_fx).std(ddof=1)),
+                "Vol Impact (CAD − Local)": vol_cad - vol_loc,
+                "Best FX Year": f"{r_fx[best_idx]:+.2%} ({yearly_df['Year'].iloc[best_idx]})",
+                "Worst FX Year": f"{r_fx[worst_idx]:+.2%} ({yearly_df['Year'].iloc[worst_idx]})",
+            }
+        )
+
+    return Page1FXOutput(
+        yearly_fx_df=pd.DataFrame(yearly_data),
+        summary_df=pd.DataFrame(summary_rows).set_index("Portfolio"),
+    )
+
+
 if __name__ == "__main__":
     ds_yr = load_and_prepare_data(include_ytd=False)
     print("=== PAGE 1 (YEARLY DATA: 2009–2025) ===")
